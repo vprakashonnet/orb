@@ -23,6 +23,7 @@ BASE = dict(or_minutes=30, buffer=40, premium=60, hedge=5, sl_pct=30, exit_time=
             cutoff="15:00", lots=1, expiry=0, mode="paper", cost=1.5, option_buffer=10)
 CANDLE_CACHE = {}
 TRADE_HISTORY = []
+CHAIN_LOCK = threading.Lock()
 
 
 def angel_window(n=None):
@@ -54,23 +55,32 @@ def smart_call(label, func, retries=3, delay=15):
 def chain():
     global MASTER
     if not MASTER:
-        if not angel_window():
-            raise RuntimeError("Scrip master is unavailable outside market hours")
-        m = None
-        for url in URLS:
-            try:
-                r = requests.get(url, timeout=60)
-                if r.ok:
-                    m = r.json()
-                    break
-            except requests.RequestException:
-                continue
-            except (json.JSONDecodeError, ValueError):
-                continue
-        if m is None:
-            raise RuntimeError("Could not load Angel One scrip master")
-        MASTER = [x for x in m if x["name"] == "NIFTY" and x["instrumenttype"] == "OPTIDX" and x["exch_seg"] == "NFO"]
+        with CHAIN_LOCK:
+            if not MASTER:
+                if not angel_window():
+                    raise RuntimeError("Scrip master is unavailable outside market hours")
+                m = None
+                for url in URLS:
+                    try:
+                        r = requests.get(url, timeout=15)
+                        if r.ok:
+                            m = r.json()
+                            break
+                    except requests.RequestException:
+                        continue
+                    except (json.JSONDecodeError, ValueError):
+                        continue
+                if m is None:
+                    raise RuntimeError("Could not load Angel One scrip master")
+                MASTER = [x for x in m if x["name"] == "NIFTY" and x["instrumenttype"] == "OPTIDX" and x["exch_seg"] == "NFO"]
     return MASTER
+
+
+def warm_chain():
+    try:
+        chain()
+    except Exception:
+        pass
 
 
 def expiries():
@@ -312,7 +322,7 @@ def home(): return send_from_directory(os.path.dirname(os.path.abspath(__file__)
 @app.get("/api/state")
 def state():
     s = cur()
-    try: ex = expiries()[:2] if angel_window() or MASTER else []
+    try: ex = expiries()[:2] if MASTER else []
     except Exception as e: ex, expiry_error = [], f"{type(e).__name__}: {e}"
     else: expiry_error = ""
     return jsonify(S=s.S, cfg=s.cfg, expiries=ex, logged_in=bool(sa), client=CLIENT, has_key=bool(API_KEY),
@@ -351,12 +361,13 @@ def login():
         import pyotp
         t = d["totp"].replace(" ", "")
         code = t if t.isdigit() and len(t) == 6 else pyotp.TOTP(t).now()   # secret or a live 6-digit code
-        s = SmartConnect(api_key=(API_KEY or d.get("api_key", "")).strip())
+        s = SmartConnect(api_key=(API_KEY or d.get("api_key", "")).strip(), timeout=10)
         r = s.generateSession(d["client_id"].strip(), d["pin"].strip(), code)
         if not r.get("status"): return jsonify(ok=False, msg=r.get("message", "Login failed")), 401
     except Exception as e:
         return jsonify(ok=False, msg=f"{type(e).__name__}: {e}"), 401
     sa, CLIENT = s, d["client_id"].strip()
+    threading.Thread(target=warm_chain, daemon=True, name="scrip-master-load").start()
     return jsonify(ok=True)
 
 

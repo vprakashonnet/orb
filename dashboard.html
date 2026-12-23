@@ -222,8 +222,12 @@ document.getElementById('live').onchange=async e=>{
 async function doLogin(){
  const b={};['api_key','client_id','pin','totp'].forEach(k=>b[k]=document.getElementById(k).value);
  document.getElementById('lerr').textContent='Connecting…';
- const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
- const j=await r.json();document.getElementById('lerr').textContent=r.ok?'':(j.msg||'Login failed');
- if(r.ok)['api_key','pin','totp'].forEach(k=>document.getElementById(k).value='');refresh();}
+ const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),25000);
+ try{
+  const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b),signal:controller.signal});
+  const j=await r.json();document.getElementById('lerr').textContent=r.ok?'':(j.msg||'Login failed');
+  if(r.ok)['api_key','pin','totp'].forEach(k=>document.getElementById(k).value='');refresh();
+ }catch(e){document.getElementById('lerr').textContent=e.name==='AbortError'?'Login timed out. Check server connection and try again.':'Could not reach the login service. Try again.';}
+ finally{clearTimeout(timer);}}
 refresh();setInterval(refresh,3000);
 </script></body></html>
