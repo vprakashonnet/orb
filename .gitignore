@@ -3,6 +3,7 @@ __pycache__/
 .venv/
 venv/
 .env
+logs/
 orb_state.json
 orb_trade_history.json
 orb-tunnel.service
