@@ -208,6 +208,7 @@ async function refresh(){
  BUY ${p.hedge.strike} ${p.hedge.type=='PE'?'Put':'Call'} @ ${p.hedge.px} → <b>${L?L.hedge:'…'}</b><br>
  Stop-loss: sold leg ≥ <b>${p.sl.toFixed(2)}</b><br>
  Open P&L (after cost): <b class="${L&&L.pnl>=0?'pos':'neg'}">${L?L.pnl:'…'}</b>`:'No open trade'+(S.picks?'<br>9:20 picks: SELL '+S.picks.PE.strike+' Put @ '+S.picks.PE.px+' / SELL '+S.picks.CE.strike+' Call @ '+S.picks.CE.px:'');
+ if(cur==='B'){const ps=Object.entries(S.positions||{}),ls=S.live||{};document.getElementById('pos').innerHTML=ps.length?ps.map(([ot,p])=>{const L=ls[ot];return `<b>${ot==='CE'?'Call':'Put'}</b> · ${p.lots} lot(s) · ${p.mode}<br>SELL ${p.short.strike} ${p.short.type} @ ${p.short.px} → <b>${L?L.short:'…'}</b><br>BUY ${p.hedge.strike} ${p.hedge.type} @ ${p.hedge.px} → <b>${L?L.hedge:'…'}</b><br>Stop-loss: <b>${p.sl.toFixed(2)}</b><br>Open P&L: <b>${L?L.pnl:'…'}</b>`}).join('<hr>'):'No open trade'+(S.picks?'<br>9:20 picks: SELL '+S.picks.PE.strike+' Put @ '+S.picks.PE.px+' / SELL '+S.picks.CE.strike+' Call @ '+S.picks.CE.px:'');}
  document.getElementById('trades').innerHTML='<tr><th>Time</th><th>Side</th><th>Short</th><th>Hedge</th><th>Exit</th><th>Pts</th><th>P&L</th></tr>'+
   S.trades.map(x=>`<tr><td>${x.entry_time}</td><td>${x.side}</td><td>${x.short.strike}${x.short.type}</td><td>${x.hedge.strike}${x.hedge.type}</td><td>${x.reason} ${x.exit_time}</td><td>${x.pts}</td><td class="${x.pnl>=0?'pos':'neg'}">${x.pnl}</td></tr>`).join('');
  const tt=document.getElementById('total');tt.textContent=d.total;tt.className=d.total>=0?'pos':'neg';

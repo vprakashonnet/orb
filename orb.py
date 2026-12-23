@@ -161,7 +161,7 @@ class Strat:
         s.S = dict(date=d, status="waiting", range=None, buy=None, sell=None, trade=None,
                    trades=[], candles=[], call_candles=[], put_candles=[], call_low=None, put_low=None,
                    call_high=None, put_high=None, call_buffer=None, put_buffer=None,
-                   option_candle_time="", live=None, msg="", done=False, done_options=[], picks=None)
+                   option_candle_time="", live=None, positions={}, msg="", done=False, done_options=[], picks=None)
 
     def enter(s, side, c, n, fixed=None):
         cfg, S = s.cfg, s.S
@@ -169,19 +169,22 @@ class Strat:
         sh, hg = pick_legs(side, c["open"], cfg, fx)
         qty = cfg["lots"] * sh["lot"]
         if cfg["mode"] == "live": order(hg, "BUY", qty); order(sh, "SELL", qty)   # hedge first
-        S["trade"] = dict(side=side, idx_entry=c["open"], entry_ts=c["time"], entry_time=n.strftime("%H:%M:%S"),
-                          sl=round(sh["px"] * (1 + cfg["sl_pct"] / 100), 2), short=sh, hedge=hg,
-                          qty=qty, lots=cfg["lots"], mode=cfg["mode"])
+        trade = dict(side=side, idx_entry=c["open"], entry_ts=c["time"], entry_time=n.strftime("%H:%M:%S"),
+                     sl=round(sh["px"] * (1 + cfg["sl_pct"] / 100), 2), short=sh, hedge=hg,
+                     qty=qty, lots=cfg["lots"], mode=cfg["mode"])
         if s.pre:
             ot = (fx or sh).get("type", sh["type"])
+            S["positions"][ot] = trade
             if ot not in S["done_options"]: S["done_options"].append(ot)
             S["done"] = len(S["done_options"]) >= 2
         else:
+            S["trade"] = trade
             S["done"] = True
         S["status"] = side
 
-    def exit_trade(s, reason, idx_px, n):
-        S, t = s.S, s.S["trade"]
+    def exit_trade(s, reason, idx_px, n, option_type=None):
+        S = s.S
+        t = S["positions"][option_type] if s.pre else S["trade"]
         px = ltps([t["short"], t["hedge"]])
         sx, hx = px[t["short"]["token"]], px[t["hedge"]["token"]]
         if t["mode"] == "live": order(t["short"], "BUY", t["qty"]); order(t["hedge"], "SELL", t["qty"])
@@ -191,8 +194,13 @@ class Strat:
         S["trades"].append(t)
         TRADE_HISTORY.append(dict(t))
         save_trade_history()
-        S["trade"] = None; S["live"] = None
-        S["status"] = "stopped out" if reason == "SL" else "exited"
+        if s.pre:
+            S["positions"].pop(option_type, None)
+            if isinstance(S["live"], dict): S["live"].pop(option_type, None)
+            S["status"] = "sell" if S["positions"] else ("stopped out" if reason == "SL" else "exited")
+        else:
+            S["trade"] = None; S["live"] = None
+            S["status"] = "stopped out" if reason == "SL" else "exited"
 
     def tick(s, n, cs):
         cfg, S = s.cfg, s.S
@@ -206,7 +214,7 @@ class Strat:
             S["option_candle_time"] = hm
         end = "09:50" if s.pre else (dt.datetime.combine(n.date(), dt.time(9, 15)) + dt.timedelta(minutes=int(cfg["or_minutes"]))).strftime("%H:%M")
         closed = [c for c in cs if c["hm"] < hm]
-        if hm >= end and S["trade"] is None and (s.pre or not S["done"]):
+        if hm >= end and (s.pre or S["trade"] is None) and (s.pre or not S["done"]):
             if s.pre and S["picks"]:
                 call_range = [c for c in S["call_candles"] if "09:20" <= c["hm"] < end]
                 put_range = [c for c in S["put_candles"] if "09:20" <= c["hm"] < end]
@@ -230,8 +238,7 @@ class Strat:
                         signal = next((c for c in closed_after_range if buffer is not None and c["close"] < buffer), None)
                         if signal:
                             s.enter("sell", cs[-1], n, S["picks"][ot])
-                            S["trade"].update(signal_option=ot, signal_candle_time=signal["hm"], option_buffer=buffer)
-                            break
+                            S["positions"][ot].update(signal_option=ot, signal_candle_time=signal["hm"], option_buffer=buffer)
             else:
                 rc = [c for c in cs if c["hm"] < end]
                 if rc:
@@ -249,12 +256,30 @@ class Strat:
                             if nxt["hm"] < cfg["cutoff"] and hm <= late: s.enter(side, nxt, n)
                             else: S["done"] = True; S["msg"] = "Signal missed (too late) - no trade today"
                             break
-        t = S["trade"]
-        if t:
-            if hm >= cfg["exit_time"]: return s.exit_trade("TIME", cs[-1]["close"], n)
-            px = ltps([t["short"], t["hedge"]]); sp, h = px[t["short"]["token"]], px[t["hedge"]["token"]]
-            if sp >= t["sl"]: return s.exit_trade("SL", cs[-1]["close"], n)
-            S["live"] = dict(short=sp, hedge=h, pnl=round(((t["short"]["px"] - sp) + (h - t["hedge"]["px"]) - cfg["cost"]) * t["qty"], 2))
+        if s.pre:
+            positions = S["positions"]
+            if positions:
+                if not isinstance(S["live"], dict): S["live"] = {}
+                active_legs = [leg for t in positions.values() for leg in (t["short"], t["hedge"])]
+                px = ltps(active_legs)
+                for ot, t in list(positions.items()):
+                    sp, h = px[t["short"]["token"]], px[t["hedge"]["token"]]
+                    if hm >= cfg["exit_time"]:
+                        s.exit_trade("TIME", cs[-1]["close"], n, ot)
+                    elif sp >= t["sl"]:
+                        s.exit_trade("SL", cs[-1]["close"], n, ot)
+                    else:
+                        S["live"][ot] = dict(short=sp, hedge=h,
+                            pnl=round(((t["short"]["px"] - sp) + (h - t["hedge"]["px"]) - cfg["cost"]) * t["qty"], 2))
+            elif S["live"] == {}:
+                S["live"] = None
+        else:
+            t = S["trade"]
+            if t:
+                if hm >= cfg["exit_time"]: return s.exit_trade("TIME", cs[-1]["close"], n)
+                px = ltps([t["short"], t["hedge"]]); sp, h = px[t["short"]["token"]], px[t["hedge"]["token"]]
+                if sp >= t["sl"]: return s.exit_trade("SL", cs[-1]["close"], n)
+                S["live"] = dict(short=sp, hedge=h, pnl=round(((t["short"]["px"] - sp) + (h - t["hedge"]["px"]) - cfg["cost"]) * t["qty"], 2))
 
 
 ST = {"A": Strat("A", {}), "B": Strat("B", dict(premium=70, cutoff="14:00"), pre=True)}
@@ -281,8 +306,17 @@ def load():
                     v.S = d[k]["S"]
                     v.S.setdefault("call_high", None); v.S.setdefault("put_high", None)
                     v.S.setdefault("done_options", [])
+                    v.S.setdefault("positions", {})
                     if v.pre:
-                        for trade in v.S.get("trades", []) + ([v.S["trade"]] if v.S.get("trade") else []):
+                        v.S.setdefault("trade", None)
+                        if v.S.get("trade"):
+                            old_trade = v.S.pop("trade")
+                            ot = old_trade.get("short", {}).get("type")
+                            if ot in ("CE", "PE"): v.S["positions"].setdefault(ot, old_trade)
+                        v.S["trade"] = None
+                        v.S["live"] = None
+                        active = list(v.S["positions"].values())
+                        for trade in v.S.get("trades", []) + active:
                             ot = trade.get("short", {}).get("type")
                             if ot in ("CE", "PE") and ot not in v.S["done_options"]:
                                 v.S["done_options"].append(ot)
@@ -372,7 +406,7 @@ def settings():
 def mode():
     s, d = cur(), request.json
     if d["mode"] == "live" and not d.get("confirm"): return jsonify(ok=False), 400
-    if s.S["trade"]: return jsonify(ok=False, msg="Trade open"), 400
+    if s.S["trade"] or s.S.get("positions"): return jsonify(ok=False, msg="Trade open"), 400
     s.cfg["mode"] = d["mode"]; save(); return jsonify(ok=True)
 
 
