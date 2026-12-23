@@ -161,7 +161,7 @@ class Strat:
         s.S = dict(date=d, status="waiting", range=None, buy=None, sell=None, trade=None,
                    trades=[], candles=[], call_candles=[], put_candles=[], call_low=None, put_low=None,
                    call_high=None, put_high=None, call_buffer=None, put_buffer=None,
-                   option_candle_time="", live=None, msg="", done=False, picks=None)
+                   option_candle_time="", live=None, msg="", done=False, done_options=[], picks=None)
 
     def enter(s, side, c, n, fixed=None):
         cfg, S = s.cfg, s.S
@@ -172,7 +172,13 @@ class Strat:
         S["trade"] = dict(side=side, idx_entry=c["open"], entry_ts=c["time"], entry_time=n.strftime("%H:%M:%S"),
                           sl=round(sh["px"] * (1 + cfg["sl_pct"] / 100), 2), short=sh, hedge=hg,
                           qty=qty, lots=cfg["lots"], mode=cfg["mode"])
-        S["status"] = side; S["done"] = True
+        if s.pre:
+            ot = (fx or sh).get("type", sh["type"])
+            if ot not in S["done_options"]: S["done_options"].append(ot)
+            S["done"] = len(S["done_options"]) >= 2
+        else:
+            S["done"] = True
+        S["status"] = side
 
     def exit_trade(s, reason, idx_px, n):
         S, t = s.S, s.S["trade"]
@@ -200,7 +206,7 @@ class Strat:
             S["option_candle_time"] = hm
         end = "09:50" if s.pre else (dt.datetime.combine(n.date(), dt.time(9, 15)) + dt.timedelta(minutes=int(cfg["or_minutes"]))).strftime("%H:%M")
         closed = [c for c in cs if c["hm"] < hm]
-        if hm >= end and S["trade"] is None and not S["done"]:
+        if hm >= end and S["trade"] is None and (s.pre or not S["done"]):
             if s.pre and S["picks"]:
                 call_range = [c for c in S["call_candles"] if "09:20" <= c["hm"] < end]
                 put_range = [c for c in S["put_candles"] if "09:20" <= c["hm"] < end]
@@ -219,6 +225,7 @@ class Strat:
                         ("CE", S["call_buffer"], S["call_candles"]),
                         ("PE", S["put_buffer"], S["put_candles"]),
                     ):
+                        if ot in S["done_options"]: continue
                         closed_after_range = [c for c in candles if end <= c["hm"] < hm]
                         signal = next((c for c in closed_after_range if buffer is not None and c["close"] < buffer), None)
                         if signal:
@@ -273,6 +280,13 @@ def load():
                 if d[k]["S"]["date"] == str(now().date()):
                     v.S = d[k]["S"]
                     v.S.setdefault("call_high", None); v.S.setdefault("put_high", None)
+                    v.S.setdefault("done_options", [])
+                    if v.pre:
+                        for trade in v.S.get("trades", []) + ([v.S["trade"]] if v.S.get("trade") else []):
+                            ot = trade.get("short", {}).get("type")
+                            if ot in ("CE", "PE") and ot not in v.S["done_options"]:
+                                v.S["done_options"].append(ot)
+                        v.S["done"] = len(v.S["done_options"]) >= 2
     except Exception:
         pass
     try:
