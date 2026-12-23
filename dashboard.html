@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>ORB Dashboard</title>
+<script src="https://unpkg.com/lightweight-charts@4.1.3/dist/lightweight-charts.standalone.production.js"></script>
+<style>
+body{font-family:system-ui,sans-serif;margin:0;background:#0f1319;color:#e6e9ef}
+header{display:flex;align-items:center;gap:16px;padding:12px 20px;background:#171c25}
+.badge{padding:4px 12px;border-radius:12px;background:#2a3140;font-weight:600;text-transform:uppercase;font-size:13px}
+.buy{background:#1b7f4b}.sell{background:#b23a3a}.stopped\ out{background:#b26a1b}.range\ ready{background:#2b5fa8}
+main{display:grid;grid-template-columns:1fr 300px;gap:16px;padding:16px}
+.card{background:#171c25;border-radius:8px;padding:14px;margin-bottom:16px}
+h3{margin:0 0 10px;font-size:14px;color:#9aa5b8}
+#chart{height:420px;display:grid;grid-template-columns:1fr 1fr;gap:12px}
+#chartCall,#chartPut{min-width:0;height:420px;position:relative}
+#chartCall::before,#chartPut::before{position:absolute;left:10px;top:8px;z-index:3;color:#c5cbd8;font-size:12px;font-weight:600;pointer-events:none}
+#chartCall::before{content:"CALL"}
+#chartPut::before{content:"PUT"}
+#chartCall{display:none}
+#chartPut{display:none}
+#chart.optionCharts #chartNifty{display:none}
+#chart.optionCharts #chartCall,#chart.optionCharts #chartPut{display:block}
+#chart.optionCharts #chartLegend{display:none}
+#chart:not(.optionCharts) #chartNifty{display:block}
+#chart:not(.optionCharts) #chartNifty{grid-column:1/-1}
+#chartNifty{height:420px;position:relative}
+#chartLegend{position:absolute;top:10px;right:10px;z-index:3;display:flex;align-items:center;gap:14px;color:#c5cbd8;font-size:12px;background:rgba(23,28,37,.92);padding:6px 8px;border-radius:4px;pointer-events:none}
+.legendItem{display:flex;align-items:center;gap:5px;white-space:nowrap}
+.legendLine{display:inline-block;width:18px;border-top:2px solid #7a8599}
+.legendLine.range{border-top-style:dotted}
+.legendLine.buy{border-top-color:#3ecf8e;border-top-style:dotted}
+.legendLine.sell{border-top-color:#ff6b6b;border-top-style:dotted}
+.legendLine.entry{border-top-color:#4da3ff}
+.legendLine.stop{border-top-color:#ff9f43}
+#chartStatus{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#9aa5b8;font-size:13px;pointer-events:none;z-index:2;text-align:center;padding:20px;box-sizing:border-box}
+label{display:block;font-size:12px;color:#9aa5b8;margin-top:8px}
+input,select{width:100%;padding:5px;background:#0f1319;color:#e6e9ef;border:1px solid #2a3140;border-radius:4px;box-sizing:border-box}
+button{margin-top:12px;padding:7px 14px;border:0;border-radius:4px;background:#2b5fa8;color:#fff;cursor:pointer;width:100%}
+table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:5px 8px;text-align:left;border-bottom:1px solid #2a3140}
+.pos{color:#3ecf8e}.neg{color:#ff6b6b}
+.sw{display:flex;align-items:center;gap:8px;font-size:13px}.sw input{width:auto}
+#msg{color:#ffb454;font-size:13px}
+.tab{width:auto;margin:0;background:#2a3140}.tab.on{background:#2b5fa8}
+#login{position:fixed;inset:0;background:#0f1319;display:flex;align-items:center;justify-content:center;z-index:10}
+#login .card{width:340px;margin:0}#lerr{color:#ff6b6b;font-size:13px;margin-top:8px}
+#settingsCard.hiddenSettings{display:none}
+#settingsToggle{width:auto;margin:0 0 10px;padding:5px 10px;background:#2a3140}
+main.settingsHidden{grid-template-columns:1fr}
+</style></head><body>
+<header><b>Nifty ORB</b><button class="tab on" id="tA" onclick="tab('A')">ORB-1 · Rs 60</button><button class="tab" id="tB" onclick="tab('B')">ORB-2 · 9:20 pick, Rs 70</button><button id="settingsToggle" type="button" onclick="toggleSettings()">Hide settings</button><span id="status" class="badge">waiting</span><span id="username" style="color:#9aa5b8;font-size:13px">Not logged in</span>
+<label class="sw" style="margin:0 0 0 auto"><input type="checkbox" id="live"> <span id="modeTxt">PAPER</span></label>
+<span id="msg"></span></header>
+<main><div>
+<div class="card"><h3 id="chartTitle">Nifty 50 · 1-min</h3><div id="chart"><div id="chartNifty" style="position:relative"></div><div id="chartCall"></div><div id="chartPut"></div><div id="chartLegend"><span class="legendItem"><span class="legendLine range"></span>Range</span><span class="legendItem"><span class="legendLine buy"></span>Buy line</span><span class="legendItem"><span class="legendLine sell"></span>Sell line</span><span class="legendItem"><span class="legendLine entry"></span>Entry</span><span class="legendItem"><span class="legendLine stop"></span>Stop-loss</span></div><div id="chartStatus">Loading chart...</div></div></div>
+<div class="card"><h3>Open position</h3><div id="pos">No open trade</div></div>
+<div class="card"><h3>Today's trades</h3><table id="trades"></table><p>Total: <b id="total">0</b></p></div>
+</div>
+<div class="card" id="settingsCard"><h3>Settings</h3><div id="settingsFields">
+<label>Opening range (min)<input id="or_minutes" type="number"></label>
+<label>Buffer (% of range)<input id="buffer" type="number"></label>
+<label>ORB-2 low-break buffer (%)<input id="option_buffer" type="number"></label>
+<label>Premium to sell (Rs)<input id="premium" type="number"></label>
+<label>Hedge premium (Rs)<input id="hedge" type="number"></label>
+<label>Stop-loss (% rise in sold option premium)<input id="sl_pct" type="number"></label>
+<label>Exit time<input id="exit_time" type="time"></label>
+<label>Lots<input id="lots" type="number" min="1"></label>
+<label>Expiry (default: this week's; choose next week's if needed)<select id="expiry"></select></label>
+<button onclick="saveCfg()">Save settings</button></div></div></main>
+<div id="login"><div class="card"><h3>Angel One login</h3>
+<label id="lkey">API key<input id="api_key" type="password" autocomplete="off"></label>
+<label>Client code<input id="client_id" autocomplete="off"></label>
+<label>PIN<input id="pin" type="password" autocomplete="off"></label>
+<label>TOTP secret (or current 6-digit code)<input id="totp" type="password" autocomplete="off"></label>
+<button onclick="doLogin()">Connect (starts in paper mode)</button><div id="lerr"></div></div></div>
+<script>
+let chart=null,niftyChart=null,callChart=null,putChart=null,cs=null,callCs=null,putCs=null,niftyBuyLine=null,niftySellLine=null,callLowLine=null,putLowLine=null,chartReady=false;
+const chartStatus=document.getElementById('chartStatus');
+try{
+ if(!window.LightweightCharts) throw new Error('Chart library could not be loaded');
+ const options={layout:{background:{color:'#171c25'},textColor:'#c5cbd8'},grid:{vertLines:{color:'#222a37'},horzLines:{color:'#222a37'}},timeScale:{timeVisible:true}};
+ niftyChart=LightweightCharts.createChart(document.getElementById('chartNifty'),options);
+ callChart=LightweightCharts.createChart(document.getElementById('chartCall'),options);
+ putChart=LightweightCharts.createChart(document.getElementById('chartPut'),options);
+ cs=niftyChart.addCandlestickSeries();
+ niftyBuyLine=niftyChart.addLineSeries({color:'#3ecf8e',lineWidth:2,lineStyle:2,lastValueVisible:false,priceLineVisible:false});
+ niftySellLine=niftyChart.addLineSeries({color:'#ff6b6b',lineWidth:2,lineStyle:2,lastValueVisible:false,priceLineVisible:false});
+ callCs=callChart.addCandlestickSeries({upColor:'#4da3ff',downColor:'#225da8',borderUpColor:'#4da3ff',borderDownColor:'#225da8',wickUpColor:'#4da3ff',wickDownColor:'#225da8'});
+ putCs=putChart.addCandlestickSeries({upColor:'#ff9f43',downColor:'#a86220',borderUpColor:'#ff9f43',borderDownColor:'#a86220',wickUpColor:'#ff9f43',wickDownColor:'#a86220'});
+ callLowLine=callChart.addLineSeries({color:'#ff6b6b',lineWidth:2,lineStyle:2,lastValueVisible:true,priceLineVisible:true,title:'Call break buffer'});
+ putLowLine=putChart.addLineSeries({color:'#ff6b6b',lineWidth:2,lineStyle:2,lastValueVisible:true,priceLineVisible:true,title:'Put break buffer'});
+ chartReady=true;
+ chartStatus.style.display='none';
+}catch(e){
+ chartStatus.textContent='Chart unavailable: '+e.message;
+}
+let lines=[],inited=false;
+let cur='A';function tab(k){cur=k;inited=false;['A','B'].forEach(x=>document.getElementById('t'+x).className='tab'+(x==k?' on':''));refresh();}
+const ids=['or_minutes','buffer','option_buffer','premium','hedge','sl_pct','exit_time','lots','expiry'];
+function pl(p,c,t,lineStyle=0,s=2){if(chartReady)lines.push(cs.createPriceLine({price:p,color:c,lineWidth:s,lineStyle,axisLabelVisible:true,title:t}))}
+function toggleSettings(){
+ const card=document.getElementById('settingsCard');
+ const hidden=card.classList.toggle('hiddenSettings');
+ document.querySelector('main').classList.toggle('settingsHidden',hidden);
+ document.getElementById('settingsToggle').textContent=hidden?'Show settings':'Hide settings';
+ setTimeout(()=>{
+  if(chartReady){
+   if(cur==='B'){
+    const c=document.getElementById('chartCall'),p=document.getElementById('chartPut');
+    if(callChart) callChart.resize(c.clientWidth,420);
+    if(putChart) putChart.resize(p.clientWidth,420);
+   }else{
+    if(niftyChart) niftyChart.resize(document.getElementById('chartNifty').clientWidth,420);
+   }
+  }
+ },50);
+}
+async function refresh(){
+ let d,S,c;
+ try{
+  d=await (await fetch('/api/state?s='+cur)).json();S=d.S;c=d.cfg;
+ }catch(e){
+  chartStatus.style.display='flex';
+  chartStatus.textContent='Unable to reach the dashboard server';
+  document.getElementById('msg').textContent='Unable to reach the dashboard server';
+  return;
+ }
+ document.getElementById('username').textContent=d.logged_in?('User: '+d.client):'Not logged in';
+ document.getElementById('login').style.display=d.logged_in?'none':'flex';
+ document.getElementById('lkey').style.display=d.has_key?'none':'block';
+ const st=document.getElementById('status');st.textContent=S.status;st.className='badge '+S.status;
+ document.getElementById('msg').textContent=S.msg;
+ document.getElementById('live').checked=c.mode==='live';document.getElementById('modeTxt').textContent=c.mode.toUpperCase();
+ if(!inited||!document.activeElement.matches('input,select')){
+  const ex=document.getElementById('expiry');ex.innerHTML=d.expiries.map((e,i)=>`<option value="${i}">${i?'Next week':'This week'} (${e})</option>`).join('');
+  ids.forEach(k=>document.getElementById(k).value=c[k]);inited=true;}
+ if(cur==='B'){
+  document.getElementById('chartTitle').textContent=S.picks
+   ?'ORB-2 · '+S.picks.CE.strike+' CE (blue) break '+(S.call_buffer??'—')+' / '+S.picks.PE.strike+' PE (orange) break '+(S.put_buffer??'—')
+   :'ORB-2 · Selected Call & Put';
+  if(chartReady){
+   document.getElementById('chart').classList.add('optionCharts');
+   document.getElementById('chartCall').style.border='1px solid #225da8';
+   document.getElementById('chartPut').style.border='1px solid #a86220';
+   cs.setData([]);callCs.setData(S.call_candles||[]);putCs.setData(S.put_candles||[]);
+   const callData=S.call_candles||[],putData=S.put_candles||[];
+   const rangeCall=callData.filter(x=>x.hm>= '09:20'&&x.hm<'09:50');
+   const rangePut=putData.filter(x=>x.hm>= '09:20'&&x.hm<'09:50');
+   const callLow=S.call_low??(rangeCall.length?Math.min(...rangeCall.map(x=>x.low)):null);
+   const putLow=S.put_low??(rangePut.length?Math.min(...rangePut.map(x=>x.low)):null);
+   const optionBuffer=Number(c?.option_buffer??10);
+   const callBuffer=S.call_buffer??(callLow===null?null:Math.round(callLow*(1-optionBuffer/100)*100)/100);
+   const putBuffer=S.put_buffer??(putLow===null?null:Math.round(putLow*(1-optionBuffer/100)*100)/100);
+   S.call_buffer=callBuffer;S.put_buffer=putBuffer;
+   callLowLine.setData(callData.length&&callBuffer!==null
+    ?[{time:callData[0].time,value:callBuffer},{time:callData[callData.length-1].time,value:callBuffer}]:[]);
+   putLowLine.setData(putData.length&&putBuffer!==null
+    ?[{time:putData[0].time,value:putBuffer},{time:putData[putData.length-1].time,value:putBuffer}]:[]);
+   if(S.picks) document.getElementById('chartTitle').textContent='ORB-2 · '+S.picks.CE.strike+' CE (blue) break '+(callBuffer??'—')+' / '+S.picks.PE.strike+' PE (orange) break '+(putBuffer??'—');
+   if(niftyBuyLine) niftyBuyLine.setData([]);
+   if(niftySellLine) niftySellLine.setData([]);
+   requestAnimationFrame(()=>{
+    if(callChart) callChart.resize(document.getElementById('chartCall').clientWidth,420);
+    if(putChart) putChart.resize(document.getElementById('chartPut').clientWidth,420);
+    callChart.timeScale().fitContent();putChart.timeScale().fitContent();
+   });
+   if((S.call_candles&&S.call_candles.length)||(S.put_candles&&S.put_candles.length)){chartStatus.style.display='none';}
+   else{
+    chartStatus.style.display='flex';
+    chartStatus.textContent=!d.logged_in?'Login to load option candles':(S.picks?'Waiting for option 1-minute candles':'Waiting until the 09:20 option pick');
+   }
+  }
+ }else{
+  document.getElementById('chartTitle').textContent='Nifty 50 · 1-min';
+  if(chartReady){
+   document.getElementById('chart').classList.remove('optionCharts');
+   document.getElementById('chartCall').style.border='0';
+   document.getElementById('chartPut').style.border='0';
+   cs.setData(S.candles||[]);callCs.setData([]);putCs.setData([]);
+   const data=S.candles||[];
+   if(niftyBuyLine) niftyBuyLine.setData(data.length&&S.buy!==null&&S.buy!==undefined
+    ?[{time:data[0].time,value:S.buy},{time:data[data.length-1].time,value:S.buy}]:[]);
+   if(niftySellLine) niftySellLine.setData(data.length&&S.sell!==null&&S.sell!==undefined
+    ?[{time:data[0].time,value:S.sell},{time:data[data.length-1].time,value:S.sell}]:[]);
+   if(callLowLine) callLowLine.setData([]);
+   if(putLowLine) putLowLine.setData([]);
+   requestAnimationFrame(()=>{
+    if(niftyChart) niftyChart.resize(document.getElementById('chartNifty').clientWidth,420);
+    niftyChart.timeScale().fitContent();
+   });
+   if(S.candles&&S.candles.length){chartStatus.style.display='none';}
+   else{
+    chartStatus.style.display='flex';
+    chartStatus.textContent=!d.logged_in?'Login to load Nifty 1-minute candles':(S.msg||'Waiting for Nifty 1-minute candles');
+   }
+   }
+ }
+ if(chartReady){
+   lines.forEach(l=>cs.removePriceLine(l));lines=[];
+   if(S.range){
+    pl(S.range.h,'#7a8599','Range H',2,1);
+    pl(S.range.l,'#7a8599','Range L',2,1);
+   }
+   const t=S.trade||S.trades[S.trades.length-1];
+   if(t){pl(t.idx_entry,'#4da3ff','Entry',0,2);
+    cs.setMarkers([{time:t.entry_ts,position:t.side=='buy'?'belowBar':'aboveBar',color:'#4da3ff',shape:t.side=='buy'?'arrowUp':'arrowDown',text:'Entry'}]);}else cs.setMarkers([]);
+ }
+ const p=S.trade,L=S.live;
+ document.getElementById('pos').innerHTML=p?`<b>${p.side=='buy'?'Bullish':'Bearish'}</b> · ${p.lots} lot(s) · ${p.mode}<br>
+ SELL ${p.short.strike} ${p.short.type=='PE'?'Put':'Call'} (${p.short.expiry}) @ ${p.short.px} → <b>${L?L.short:'…'}</b><br>
+ BUY ${p.hedge.strike} ${p.hedge.type=='PE'?'Put':'Call'} @ ${p.hedge.px} → <b>${L?L.hedge:'…'}</b><br>
+ Stop-loss: sold leg ≥ <b>${p.sl.toFixed(2)}</b><br>
+ Open P&L (after cost): <b class="${L&&L.pnl>=0?'pos':'neg'}">${L?L.pnl:'…'}</b>`:'No open trade'+(S.picks?'<br>9:20 picks: SELL '+S.picks.PE.strike+' Put @ '+S.picks.PE.px+' / SELL '+S.picks.CE.strike+' Call @ '+S.picks.CE.px:'');
+ document.getElementById('trades').innerHTML='<tr><th>Time</th><th>Side</th><th>Short</th><th>Hedge</th><th>Exit</th><th>Pts</th><th>P&L</th></tr>'+
+  S.trades.map(x=>`<tr><td>${x.entry_time}</td><td>${x.side}</td><td>${x.short.strike}${x.short.type}</td><td>${x.hedge.strike}${x.hedge.type}</td><td>${x.reason} ${x.exit_time}</td><td>${x.pts}</td><td class="${x.pnl>=0?'pos':'neg'}">${x.pnl}</td></tr>`).join('');
+ const tt=document.getElementById('total');tt.textContent=d.total;tt.className=d.total>=0?'pos':'neg';
+}
+async function saveCfg(){const b={};ids.forEach(k=>b[k]=document.getElementById(k).value);
+ await fetch('/api/settings?s='+cur,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});inited=false;refresh();}
+document.getElementById('live').onchange=async e=>{
+ const live=e.target.checked;
+ if(live&&!confirm('Switch to LIVE trading? Real orders will be placed with real money.')){e.target.checked=false;return;}
+ const r=await fetch('/api/mode?s='+cur,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:live?'live':'paper',confirm:live})});
+ if(!r.ok)alert((await r.json()).msg||'Could not switch mode');refresh();};
+async function doLogin(){
+ const b={};['api_key','client_id','pin','totp'].forEach(k=>b[k]=document.getElementById(k).value);
+ document.getElementById('lerr').textContent='Connecting…';
+ const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
+ const j=await r.json();document.getElementById('lerr').textContent=r.ok?'':(j.msg||'Login failed');
+ if(r.ok)['api_key','pin','totp'].forEach(k=>document.getElementById(k).value='');refresh();}
+refresh();setInterval(refresh,3000);
+</script></body></html>
