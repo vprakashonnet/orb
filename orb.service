@@ -10,6 +10,7 @@ ExecStart=/opt/orb/.venv/bin/gunicorn --workers 1 --timeout 45 --bind 127.0.0.1:
 Restart=on-failure
 RestartSec=5
 Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/orb/access.env
 
 [Install]
 WantedBy=multi-user.target

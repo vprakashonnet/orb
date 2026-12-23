@@ -2,9 +2,9 @@
 Log in on the dashboard with API key, client code, PIN and TOTP secret (kept in memory only).
 Run: pip install smartapi-python flask requests pyotp ; python orb.py ; open http://localhost:5000
 """
-import os, json, time, threading, datetime as dt, requests
+import os, json, time, threading, datetime as dt, requests, hmac
 from zoneinfo import ZoneInfo
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, jsonify, request, send_from_directory, Response
 from SmartApi import SmartConnect
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -313,6 +313,17 @@ def loop():
 
 app = Flask(__name__)
 cur = lambda: ST[request.args.get("s", "A")]
+
+
+@app.before_request
+def protect_dashboard():
+    expected = os.environ.get("ORB_ACCESS_PASSWORD", "")
+    if not expected:  # Local development can run without the remote access gate.
+        return None
+    auth = request.authorization
+    if auth and auth.username == "orb" and hmac.compare_digest(auth.password or "", expected):
+        return None
+    return Response("Sign in required", 401, {"WWW-Authenticate": 'Basic realm="ORB dashboard", charset="UTF-8"'})
 
 
 @app.get("/")
