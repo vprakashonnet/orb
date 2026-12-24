@@ -1,4 +1,4 @@
-"""ORB algos for Nifty on Angel One (tab A = ORB-1, tab B = ORB-2). Paper mode by default.
+"""ORB algos for Nifty/Sensex on Angel One (tab A = ORB-1, tab B = ORB-2). Paper mode by default.
 Log in on the dashboard with API key, client code, PIN and TOTP secret (kept in memory only).
 Run: pip install smartapi-python flask requests pyotp ; python orb.py ; open http://localhost:5000
 """
@@ -21,6 +21,12 @@ CLIENT = ""
 MASTER = []
 BASE = dict(or_minutes=30, buffer=40, premium=60, hedge=5, sl_pct=30, exit_time="15:15",
             cutoff="15:00", lots=1, expiry=0, mode="paper", cost=1.5, option_buffer=10)
+INSTRUMENTS = {
+    "NIFTY": dict(name="NIFTY", exchange="NFO", index_exchange="NSE", index_token="99926000",
+                  premium=60, hedge=5),
+    "SENSEX": dict(name="SENSEX", exchange="BFO", index_exchange="BSE", index_token="99919000",
+                   premium=155, hedge=13),
+}
 CANDLE_CACHE = {}
 TRADE_HISTORY = []
 CHAIN_LOCK = threading.Lock()
@@ -52,7 +58,7 @@ def smart_call(label, func, retries=3, delay=15):
     raise RuntimeError(f"{label}: {last_error}")
 
 
-def chain():
+def chain(cfg=None):
     global MASTER
     if not MASTER:
         with CHAIN_LOCK:
@@ -72,8 +78,11 @@ def chain():
                         continue
                 if m is None:
                     raise RuntimeError("Could not load Angel One scrip master")
-                MASTER = [x for x in m if x["name"] == "NIFTY" and x["instrumenttype"] == "OPTIDX" and x["exch_seg"] == "NFO"]
-    return MASTER
+                MASTER = [x for x in m if x["name"] in INSTRUMENTS and x["instrumenttype"] == "OPTIDX"
+                          and x["exch_seg"] in ("NFO", "BFO")]
+    name = (cfg or {}).get("instrument", "NIFTY")
+    spec = INSTRUMENTS[name]
+    return [x for x in MASTER if x["name"] == name and x["exch_seg"] == spec["exchange"]]
 
 
 def warm_chain():
@@ -83,29 +92,35 @@ def warm_chain():
         pass
 
 
-def expiries():
+def expiries(cfg=None):
     d = lambda e: dt.datetime.strptime(e, "%d%b%Y").date()
-    return sorted({x["expiry"] for x in chain() if d(x["expiry"]) >= now().date()}, key=d)
+    return sorted({x["expiry"] for x in chain(cfg) if d(x["expiry"]) >= now().date()}, key=d)
 
 
 def ltps(legs):
     out = {}
-    toks = [l["token"] for l in legs]
-    for i in range(0, len(toks), 50):
-        r = smart_call("LTP", lambda chunk=toks[i:i + 50]: sa.getMarketData("LTP", {"NFO": chunk}))
-        for f in r["data"]["fetched"]:
-            out[str(f["symbolToken"])] = float(f["ltp"])
+    grouped = {}
+    for leg in legs:
+        grouped.setdefault(leg.get("exchange", "NFO"), []).append(leg["token"])
+    for exchange, toks in grouped.items():
+        for i in range(0, len(toks), 50):
+            chunk = toks[i:i + 50]
+            r = smart_call("LTP", lambda ex=exchange, ch=chunk: sa.getMarketData("LTP", {ex: ch}))
+            for f in r["data"]["fetched"]:
+                out[str(f["symbolToken"])] = float(f["ltp"])
     return out
 
 
 def candidates(ot, spot, cfg):
-    exp = expiries()[int(cfg["expiry"])]
+    spec = INSTRUMENTS[cfg.get("instrument", "NIFTY")]
+    exp = expiries(cfg)[int(cfg["expiry"])]
     c = []
-    for x in chain():
+    for x in chain(cfg):
         if x["expiry"] != exp or not x["symbol"].endswith(ot): continue
         k = float(x["strike"]) / 100
         if (k <= spot if ot == "PE" else k >= spot) and abs(k - spot) <= 1500:
-            c.append(dict(symbol=x["symbol"], token=x["token"], strike=k, type=ot, expiry=exp, lot=int(x["lotsize"])))
+            c.append(dict(symbol=x["symbol"], token=x["token"], strike=k, type=ot, expiry=exp,
+                          lot=int(x["lotsize"]), exchange=spec["exchange"]))
     px = ltps(c)
     for l in c: l["px"] = px.get(l["token"], 0)
     return [l for l in c if l["px"] > 0]
@@ -124,7 +139,7 @@ def pick_legs(side, spot, cfg, fixed=None):
 
 def order(leg, side, qty):
     return sa.placeOrder(dict(variety="NORMAL", tradingsymbol=leg["symbol"], symboltoken=leg["token"],
-                              transactiontype=side, exchange="NFO", ordertype="MARKET",
+                              transactiontype=side, exchange=leg.get("exchange", "NFO"), ordertype="MARKET",
                               producttype="INTRADAY", duration="DAY", quantity=str(qty)))
 
 
@@ -205,12 +220,19 @@ class Strat:
     def tick(s, n, cs):
         cfg, S = s.cfg, s.S
         hm = n.strftime("%H:%M"); S["candles"] = cs
+        if s.pre:
+            instrument = "SENSEX" if n.weekday() in (2, 3) else "NIFTY"
+            cfg["instrument"] = instrument
+            cfg["premium"] = INSTRUMENTS[instrument]["premium"]
+            cfg["hedge"] = INSTRUMENTS[instrument]["hedge"]
+            S["instrument"] = instrument
         if s.pre and hm >= "09:20" and not S["picks"]:
             S["picks"] = {ot: min(candidates(ot, cs[-1]["close"], cfg), key=lambda l: abs(l["px"] - cfg["premium"]))
                           for ot in ("PE", "CE")}
         if s.pre and S["picks"] and S.get("option_candle_time") != hm:
-            S["call_candles"] = get_candles(n, "NFO", S["picks"]["CE"]["token"])
-            S["put_candles"] = get_candles(n, "NFO", S["picks"]["PE"]["token"])
+            exchange = INSTRUMENTS[cfg["instrument"]]["exchange"]
+            S["call_candles"] = get_candles(n, exchange, S["picks"]["CE"]["token"])
+            S["put_candles"] = get_candles(n, exchange, S["picks"]["PE"]["token"])
             S["option_candle_time"] = hm
         end = "09:50" if s.pre else (dt.datetime.combine(n.date(), dt.time(9, 15)) + dt.timedelta(minutes=int(cfg["or_minutes"]))).strftime("%H:%M")
         closed = [c for c in cs if c["hm"] < hm]
@@ -282,7 +304,7 @@ class Strat:
                 S["live"] = dict(short=sp, hedge=h, pnl=round(((t["short"]["px"] - sp) + (h - t["hedge"]["px"]) - cfg["cost"]) * t["qty"], 2))
 
 
-ST = {"A": Strat("A", {}), "B": Strat("B", dict(premium=70, cutoff="14:00"), pre=True)}
+ST = {"A": Strat("A", {}), "B": Strat("B", dict(premium=60, hedge=5, cutoff="14:00"), pre=True)}
 
 
 def save():
@@ -301,7 +323,13 @@ def load():
         d = json.load(open(STATE_FILE))
         for k, v in ST.items():
             if k in d:
-                v.cfg.update(d[k]["cfg"]); v.cfg["mode"] = "paper"      # always restart in paper
+                v.cfg.update(d[k]["cfg"])
+                if k == "B":
+                    instrument = "SENSEX" if now().weekday() in (2, 3) else "NIFTY"
+                    v.cfg["instrument"] = instrument
+                    v.cfg["premium"] = INSTRUMENTS[instrument]["premium"]
+                    v.cfg["hedge"] = INSTRUMENTS[instrument]["hedge"]
+                v.cfg["mode"] = "paper"      # always restart in paper
                 if d[k]["S"]["date"] == str(now().date()):
                     v.S = d[k]["S"]
                     v.S.setdefault("call_high", None); v.S.setdefault("put_high", None)
@@ -345,15 +373,26 @@ def loop():
     while True:
         n = now(); cs = None
         try:
-            if sa and n.weekday() < 5 and "09:15" <= n.strftime("%H:%M") <= "15:30": cs = get_candles(n)
+            if sa and n.weekday() < 5 and "09:15" <= n.strftime("%H:%M") <= "15:30":
+                cs = get_candles(n)
         except Exception as e:
             for s in ST.values(): s.S["msg"] = f"Error: {type(e).__name__}: {e}"
         for s in ST.values():
             try:
-                if s.S["date"] != str(n.date()): s.reset(str(n.date()))
+                if s.S["date"] != str(n.date()):
+                    s.reset(str(n.date()))
                 if cs:
                     if s.S["msg"].startswith("Error"): s.S["msg"] = ""
-                    s.tick(n, cs)
+                    strategy_cs = cs
+                    if s.pre:
+                        instrument = "SENSEX" if n.weekday() in (2, 3) else "NIFTY"
+                        s.cfg["instrument"] = instrument
+                        s.cfg["premium"] = INSTRUMENTS[instrument]["premium"]
+                        s.cfg["hedge"] = INSTRUMENTS[instrument]["hedge"]
+                        spec = INSTRUMENTS[instrument]
+                        strategy_cs = get_candles(n, spec["index_exchange"], spec["index_token"])
+                        s.S["instrument"] = instrument
+                    s.tick(n, strategy_cs)
             except Exception as e:
                 s.S["msg"] = f"Error: {type(e).__name__}: {e}"
         save(); time.sleep(5)
@@ -381,7 +420,12 @@ def home(): return send_from_directory(os.path.dirname(os.path.abspath(__file__)
 @app.get("/api/state")
 def state():
     s = cur()
-    try: ex = expiries()[:2] if MASTER else []
+    if s.pre:
+        instrument = "SENSEX" if now().weekday() in (2, 3) else "NIFTY"
+        s.cfg["instrument"] = instrument
+        s.cfg["premium"] = INSTRUMENTS[instrument]["premium"]
+        s.cfg["hedge"] = INSTRUMENTS[instrument]["hedge"]
+    try: ex = expiries(s.cfg)[:2] if MASTER else []
     except Exception as e: ex, expiry_error = [], f"{type(e).__name__}: {e}"
     else: expiry_error = ""
     return jsonify(S=s.S, cfg=s.cfg, expiries=ex, logged_in=bool(sa), client=CLIENT, has_key=bool(API_KEY),

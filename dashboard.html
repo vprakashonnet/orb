@@ -45,7 +45,7 @@ table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:5px 8px;t
 #settingsToggle{width:auto;margin:0 0 10px;padding:5px 10px;background:#2a3140}
 main.settingsHidden{grid-template-columns:1fr}
 </style></head><body>
-<header><b>Nifty ORB</b><button class="tab on" id="tA" onclick="tab('A')">ORB-1 · Rs 60</button><button class="tab" id="tB" onclick="tab('B')">ORB-2 · 9:20 pick, Rs 70</button><button id="settingsToggle" type="button" onclick="toggleSettings()">Hide settings</button><span id="status" class="badge">waiting</span><span id="username" style="color:#9aa5b8;font-size:13px">Not logged in</span>
+<header><b>ORB</b><button class="tab on" id="tA" onclick="tab('A')">ORB-1 · Rs 60</button><button class="tab" id="tB" onclick="tab('B')">ORB-2 · 9:20 pick · NIFTY 60/5 · SENSEX 155/13</button><button id="settingsToggle" type="button" onclick="toggleSettings()">Hide settings</button><span id="status" class="badge">waiting</span><span id="username" style="color:#9aa5b8;font-size:13px">Not logged in</span>
 <label class="sw" style="margin:0 0 0 auto"><input type="checkbox" id="live"> <span id="modeTxt">PAPER</span></label>
 <span id="msg"></span></header>
 <main><div>
@@ -132,9 +132,10 @@ async function refresh(){
   const ex=document.getElementById('expiry');ex.innerHTML=d.expiries.map((e,i)=>`<option value="${i}">${i?'Next week':'This week'} (${e})</option>`).join('');
   ids.forEach(k=>document.getElementById(k).value=c[k]);inited=true;}
  if(cur==='B'){
+  const instrument=S.instrument||(new Date().getDay()===3||new Date().getDay()===4?'SENSEX':'NIFTY');
   document.getElementById('chartTitle').textContent=S.picks
-   ?'ORB-2 · '+S.picks.CE.strike+' CE (blue) break '+(S.call_buffer??'—')+' / '+S.picks.PE.strike+' PE (orange) break '+(S.put_buffer??'—')
-   :'ORB-2 · Selected Call & Put';
+   ?instrument+' ORB-2 · '+S.picks.CE.strike+' CE (blue) break '+(S.call_buffer??'—')+' / '+S.picks.PE.strike+' PE (orange) break '+(S.put_buffer??'—')
+   :instrument+' ORB-2 · Selected Call & Put';
   if(chartReady){
    document.getElementById('chart').classList.add('optionCharts');
    document.getElementById('chartCall').style.border='1px solid #225da8';
@@ -153,7 +154,7 @@ async function refresh(){
     ?[{time:callData[0].time,value:callBuffer},{time:callData[callData.length-1].time,value:callBuffer}]:[]);
    putLowLine.setData(putData.length&&putBuffer!==null
     ?[{time:putData[0].time,value:putBuffer},{time:putData[putData.length-1].time,value:putBuffer}]:[]);
-   if(S.picks) document.getElementById('chartTitle').textContent='ORB-2 · '+S.picks.CE.strike+' CE (blue) break '+(callBuffer??'—')+' / '+S.picks.PE.strike+' PE (orange) break '+(putBuffer??'—');
+   if(S.picks) document.getElementById('chartTitle').textContent=(S.instrument||instrument)+' ORB-2 · '+S.picks.CE.strike+' CE (blue) break '+(callBuffer??'—')+' / '+S.picks.PE.strike+' PE (orange) break '+(putBuffer??'—');
    if(niftyBuyLine) niftyBuyLine.setData([]);
    if(niftySellLine) niftySellLine.setData([]);
    requestAnimationFrame(()=>{
