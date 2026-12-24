@@ -57,6 +57,7 @@ main.settingsHidden{grid-template-columns:1fr}
 <label>Opening range (min)<input id="or_minutes" type="number"></label>
 <label>Buffer (% of range)<input id="buffer" type="number"></label>
 <label>ORB-2 low-break buffer (%)<input id="option_buffer" type="number"></label>
+<label id="pickTimeField">ORB-2 strike selection time (IST)<input id="pick_time" type="time" min="09:15" max="13:28" step="60"></label>
 <label>Premium to sell (Rs)<input id="premium" type="number"></label>
 <label>Hedge premium (Rs)<input id="hedge" type="number"></label>
 <label>Stop-loss (% rise in sold option premium)<input id="sl_pct" type="number"></label>
@@ -93,7 +94,7 @@ try{
 }
 let lines=[],inited=false;
 let cur='A';function tab(k){cur=k;inited=false;['A','B'].forEach(x=>document.getElementById('t'+x).className='tab'+(x==k?' on':''));refresh();}
-const ids=['or_minutes','buffer','option_buffer','premium','hedge','sl_pct','exit_time','lots','expiry'];
+const ids=['or_minutes','buffer','option_buffer','pick_time','premium','hedge','sl_pct','exit_time','lots','expiry'];
 function pl(p,c,t,lineStyle=0,s=2){if(chartReady)lines.push(cs.createPriceLine({price:p,color:c,lineWidth:s,lineStyle,axisLabelVisible:true,title:t}))}
 function toggleSettings(){
  const card=document.getElementById('settingsCard');
@@ -130,7 +131,9 @@ async function refresh(){
  document.getElementById('live').checked=c.mode==='live';document.getElementById('modeTxt').textContent=c.mode.toUpperCase();
  if(!inited||!document.activeElement.matches('input,select')){
   const ex=document.getElementById('expiry');ex.innerHTML=d.expiries.map((e,i)=>`<option value="${i}">${i?'Next week':'This week'} (${e})</option>`).join('');
-  ids.forEach(k=>document.getElementById(k).value=c[k]);inited=true;}
+  ids.forEach(k=>{if(c[k]!==undefined)document.getElementById(k).value=c[k];});inited=true;}
+ document.getElementById('pickTimeField').style.display=cur==='B'?'block':'none';
+ document.getElementById('tB').textContent='ORB-2 · '+(c.pick_time||'09:20')+' pick · NIFTY 60/5 · SENSEX 155/13';
  if(cur==='B'){
   const instrument=S.instrument||(new Date().getDay()===3||new Date().getDay()===4?'SENSEX':'NIFTY');
   document.getElementById('chartTitle').textContent=S.picks
@@ -159,7 +162,7 @@ async function refresh(){
    if((S.call_candles&&S.call_candles.length)||(S.put_candles&&S.put_candles.length)){chartStatus.style.display='none';}
    else{
     chartStatus.style.display='flex';
-    chartStatus.textContent=!d.logged_in?'Login to load option candles':(S.picks?'Waiting for option 1-minute candles':'Waiting until the 09:20 option pick');
+    chartStatus.textContent=!d.logged_in?'Login to load option candles':(S.picks?'Waiting for option 1-minute candles':'Waiting until the '+(c.pick_time||'09:20')+' option pick');
    }
   }
  }else{
@@ -208,8 +211,9 @@ async function refresh(){
   S.trades.map(x=>`<tr><td>${x.entry_time}</td><td>${x.side}</td><td>${x.short.strike}${x.short.type}</td><td>${x.hedge.strike}${x.hedge.type}</td><td>${x.reason} ${x.exit_time}</td><td>${x.pts}</td><td class="${x.pnl>=0?'pos':'neg'}">${x.pnl}</td></tr>`).join('');
  const tt=document.getElementById('total');tt.textContent=d.total;tt.className=d.total>=0?'pos':'neg';
 }
-async function saveCfg(){const b={};ids.forEach(k=>b[k]=document.getElementById(k).value);
- await fetch('/api/settings?s='+cur,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});inited=false;refresh();}
+async function saveCfg(){const b={};ids.forEach(k=>{if(k!=='pick_time'||cur==='B')b[k]=document.getElementById(k).value;});
+ const r=await fetch('/api/settings?s='+cur,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
+ const j=await r.json();if(!r.ok){alert(j.msg||'Could not save settings');return;}inited=false;refresh();}
 document.getElementById('live').onchange=async e=>{
  const live=e.target.checked;
  if(live&&!confirm('Switch to LIVE trading? Real orders will be placed with real money.')){e.target.checked=false;return;}

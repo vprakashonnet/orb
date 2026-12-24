@@ -226,7 +226,10 @@ class Strat:
             cfg["premium"] = INSTRUMENTS[instrument]["premium"]
             cfg["hedge"] = INSTRUMENTS[instrument]["hedge"]
             S["instrument"] = instrument
-        if s.pre and hm >= "09:20" and not S["picks"]:
+        pick_time = cfg.get("pick_time", "09:20") if s.pre else "09:20"
+        range_start_dt = dt.datetime.combine(n.date(), dt.datetime.strptime(pick_time, "%H:%M").time())
+        end = (range_start_dt + dt.timedelta(minutes=30)).strftime("%H:%M") if s.pre else (dt.datetime.combine(n.date(), dt.time(9, 15)) + dt.timedelta(minutes=int(cfg["or_minutes"]))).strftime("%H:%M")
+        if s.pre and hm >= pick_time and not S["picks"]:
             S["picks"] = {ot: min(candidates(ot, cs[-1]["close"], cfg), key=lambda l: abs(l["px"] - cfg["premium"]))
                           for ot in ("PE", "CE")}
         if s.pre and S["picks"] and S.get("option_candle_time") != hm:
@@ -234,12 +237,11 @@ class Strat:
             S["call_candles"] = get_candles(n, exchange, S["picks"]["CE"]["token"])
             S["put_candles"] = get_candles(n, exchange, S["picks"]["PE"]["token"])
             S["option_candle_time"] = hm
-        end = "09:50" if s.pre else (dt.datetime.combine(n.date(), dt.time(9, 15)) + dt.timedelta(minutes=int(cfg["or_minutes"]))).strftime("%H:%M")
         closed = [c for c in cs if c["hm"] < hm]
         if hm >= end and (s.pre or S["trade"] is None) and (s.pre or not S["done"]):
             if s.pre and S["picks"]:
-                call_range = [c for c in S["call_candles"] if "09:20" <= c["hm"] < end]
-                put_range = [c for c in S["put_candles"] if "09:20" <= c["hm"] < end]
+                call_range = [c for c in S["call_candles"] if pick_time <= c["hm"] < end]
+                put_range = [c for c in S["put_candles"] if pick_time <= c["hm"] < end]
                 option_buffer = float(cfg.get("option_buffer", 10))
                 if call_range:
                     S["call_high"] = round(max(c["high"] for c in call_range), 2)
@@ -304,7 +306,7 @@ class Strat:
                 S["live"] = dict(short=sp, hedge=h, pnl=round(((t["short"]["px"] - sp) + (h - t["hedge"]["px"]) - cfg["cost"]) * t["qty"], 2))
 
 
-ST = {"A": Strat("A", {}), "B": Strat("B", dict(premium=60, hedge=5, cutoff="14:00"), pre=True)}
+ST = {"A": Strat("A", {}), "B": Strat("B", dict(premium=60, hedge=5, cutoff="14:00", pick_time="09:20"), pre=True)}
 
 
 def save():
@@ -440,9 +442,17 @@ def history():
 @app.post("/api/settings")
 def settings():
     s = cur()
+    if s.pre and "pick_time" in request.json:
+        try: pick_time = dt.datetime.strptime(str(request.json["pick_time"]), "%H:%M").strftime("%H:%M")
+        except ValueError: return jsonify(ok=False, msg="Pick time must be HH:MM"), 400
+        if not "09:15" <= pick_time <= "13:28":
+            return jsonify(ok=False, msg="Pick time must be between 09:15 and 13:28 IST"), 400
+        if s.S.get("picks") and pick_time != s.cfg.get("pick_time", "09:20"):
+            return jsonify(ok=False, msg="Pick time cannot change after today's options are selected"), 400
     for k, v in request.json.items():
         if k in s.cfg and k != "mode":
-            s.cfg[k] = str(v) if isinstance(s.cfg[k], str) else type(s.cfg[k])(float(v))
+            if k == "pick_time": s.cfg[k] = pick_time
+            else: s.cfg[k] = str(v) if isinstance(s.cfg[k], str) else type(s.cfg[k])(float(v))
     save(); return jsonify(ok=True)
 
 
