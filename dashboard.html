@@ -142,14 +142,8 @@ async function refresh(){
    document.getElementById('chartPut').style.border='1px solid #a86220';
    cs.setData([]);callCs.setData(S.call_candles||[]);putCs.setData(S.put_candles||[]);
    const callData=S.call_candles||[],putData=S.put_candles||[];
-   const rangeCall=callData.filter(x=>x.hm>= '09:20'&&x.hm<'09:50');
-   const rangePut=putData.filter(x=>x.hm>= '09:20'&&x.hm<'09:50');
-   const callLow=S.call_low??(rangeCall.length?Math.min(...rangeCall.map(x=>x.low)):null);
-   const putLow=S.put_low??(rangePut.length?Math.min(...rangePut.map(x=>x.low)):null);
-   const optionBuffer=Number(c?.option_buffer??10);
-   const callBuffer=S.call_buffer??(callLow===null?null:Math.round(callLow*(1-optionBuffer/100)*100)/100);
-   const putBuffer=S.put_buffer??(putLow===null?null:Math.round(putLow*(1-optionBuffer/100)*100)/100);
-   S.call_buffer=callBuffer;S.put_buffer=putBuffer;
+   const callBuffer=typeof S.call_buffer==='number'?S.call_buffer:null;
+   const putBuffer=typeof S.put_buffer==='number'?S.put_buffer:null;
    callLowLine.setData(callData.length&&callBuffer!==null
     ?[{time:callData[0].time,value:callBuffer},{time:callData[callData.length-1].time,value:callBuffer}]:[]);
    putLowLine.setData(putData.length&&putBuffer!==null
