@@ -92,7 +92,7 @@ try{
 }catch(e){
  chartStatus.textContent='Chart unavailable: '+e.message;
 }
-let lines=[],inited=false;
+let lines=[],inited=false,refreshSeq=0;
 let cur='A';function tab(k){cur=k;inited=false;['A','B'].forEach(x=>document.getElementById('t'+x).className='tab'+(x==k?' on':''));refresh();}
 const ids=['or_minutes','buffer','option_buffer','pick_time','premium','hedge','sl_pct','exit_time','lots','expiry'];
 function pl(p,c,t,lineStyle=0,s=2){if(chartReady)lines.push(cs.createPriceLine({price:p,color:c,lineWidth:s,lineStyle,axisLabelVisible:true,title:t}))}
@@ -114,10 +114,14 @@ function toggleSettings(){
  },50);
 }
 async function refresh(){
+ const requestSeq=++refreshSeq,requestedTab=cur;
  let d,S,c;
  try{
-  d=await (await fetch('/api/state?s='+cur)).json();S=d.S;c=d.cfg;
+  d=await (await fetch('/api/state?s='+requestedTab)).json();
+  if(requestSeq!==refreshSeq||requestedTab!==cur)return;
+  S=d.S;c=d.cfg;
  }catch(e){
+  if(requestSeq!==refreshSeq||requestedTab!==cur)return;
   chartStatus.style.display='flex';
   chartStatus.textContent='Unable to reach the dashboard server';
   document.getElementById('msg').textContent='Unable to reach the dashboard server';
