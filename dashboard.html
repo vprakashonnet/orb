@@ -95,6 +95,12 @@ try{
 let lines=[],inited=false,refreshSeq=0;
 let cur='A';function tab(k){cur=k;inited=false;['A','B'].forEach(x=>document.getElementById('t'+x).className='tab'+(x==k?' on':''));refresh();}
 const ids=['or_minutes','buffer','option_buffer','pick_time','premium','hedge','sl_pct','exit_time','lots','expiry'];
+function brokerStatus(p){
+ if(!p.broker)return '';
+ const phase=p.broker.phase;
+ const label=phase==='PROTECTED'?'Stop order accepted':phase==='ATTENTION'?'Attention required':phase.replaceAll('_',' ').toLowerCase();
+ return '<br>Broker status: <b>'+label+'</b>';
+}
 function pl(p,c,t,lineStyle=0,s=2){if(chartReady)lines.push(cs.createPriceLine({price:p,color:c,lineWidth:s,lineStyle,axisLabelVisible:true,title:t}))}
 function toggleSettings(){
  const card=document.getElementById('settingsCard');
@@ -208,9 +214,9 @@ async function refresh(){
  document.getElementById('pos').innerHTML=p?`<b>${p.side=='buy'?'Bullish':'Bearish'}</b> · ${p.lots} lot(s) · ${p.mode}<br>
  SELL ${p.short.strike} ${p.short.type=='PE'?'Put':'Call'} (${p.short.expiry}) @ ${p.short.px} → <b>${L?L.short:'…'}</b><br>
  BUY ${p.hedge.strike} ${p.hedge.type=='PE'?'Put':'Call'} @ ${p.hedge.px} → <b>${L?L.hedge:'…'}</b><br>
- Stop-loss: sold leg ≥ <b>${p.sl.toFixed(2)}</b><br>
+ Stop-loss: sold leg ≥ <b>${p.sl.toFixed(2)}</b>${brokerStatus(p)}<br>
  Open P&L (after cost): <b class="${L&&L.pnl>=0?'pos':'neg'}">${L?L.pnl:'…'}</b>`:'No open trade'+(S.picks?'<br>9:20 picks: SELL '+S.picks.PE.strike+' Put @ '+S.picks.PE.px+' / SELL '+S.picks.CE.strike+' Call @ '+S.picks.CE.px:'');
- if(cur==='B'){const ps=Object.entries(S.positions||{}),ls=S.live||{};document.getElementById('pos').innerHTML=ps.length?ps.map(([ot,p])=>{const L=ls[ot];return `<b>${ot==='CE'?'Call':'Put'}</b> · ${p.lots} lot(s) · ${p.mode}<br>SELL ${p.short.strike} ${p.short.type} @ ${p.short.px} → <b>${L?L.short:'…'}</b><br>BUY ${p.hedge.strike} ${p.hedge.type} @ ${p.hedge.px} → <b>${L?L.hedge:'…'}</b><br>Stop-loss: <b>${p.sl.toFixed(2)}</b><br>Open P&L: <b>${L?L.pnl:'…'}</b>`}).join('<hr>'):'No open trade'+(S.picks?'<br>9:20 picks: SELL '+S.picks.PE.strike+' Put @ '+S.picks.PE.px+' / SELL '+S.picks.CE.strike+' Call @ '+S.picks.CE.px:'');}
+ if(cur==='B'){const ps=Object.entries(S.positions||{}),ls=S.live||{};document.getElementById('pos').innerHTML=ps.length?ps.map(([ot,p])=>{const L=ls[ot];return `<b>${ot==='CE'?'Call':'Put'}</b> · ${p.lots} lot(s) · ${p.mode}<br>SELL ${p.short.strike} ${p.short.type} @ ${p.short.px} → <b>${L?L.short:'…'}</b><br>BUY ${p.hedge.strike} ${p.hedge.type} @ ${p.hedge.px} → <b>${L?L.hedge:'…'}</b><br>Stop-loss: <b>${p.sl.toFixed(2)}</b>${brokerStatus(p)}<br>Open P&L: <b>${L?L.pnl:'…'}</b>`}).join('<hr>'):'No open trade'+(S.picks?'<br>9:20 picks: SELL '+S.picks.PE.strike+' Put @ '+S.picks.PE.px+' / SELL '+S.picks.CE.strike+' Call @ '+S.picks.CE.px:'');}
  document.getElementById('trades').innerHTML='<tr><th>Time</th><th>Side</th><th>Short</th><th>Hedge</th><th>Exit</th><th>Pts</th><th>P&L</th></tr>'+
   S.trades.map(x=>`<tr><td>${x.entry_time}</td><td>${x.side}</td><td>${x.short.strike}${x.short.type}</td><td>${x.hedge.strike}${x.hedge.type}</td><td>${x.reason} ${x.exit_time}</td><td>${x.pts}</td><td class="${x.pnl>=0?'pos':'neg'}">${x.pnl}</td></tr>`).join('');
  const tt=document.getElementById('total');tt.textContent=d.total;tt.className=d.total>=0?'pos':'neg';

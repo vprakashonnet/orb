@@ -6,6 +6,7 @@ import os, json, time, threading, datetime as dt, requests, hmac
 from zoneinfo import ZoneInfo
 from flask import Flask, jsonify, request, send_from_directory, Response
 from SmartApi import SmartConnect
+import broker_execution as broker
 
 IST = ZoneInfo("Asia/Kolkata")
 now = lambda: dt.datetime.now(IST)
@@ -30,6 +31,8 @@ INSTRUMENTS = {
 CANDLE_CACHE = {}
 TRADE_HISTORY = []
 CHAIN_LOCK = threading.Lock()
+SAVE_LOCK = threading.RLock()
+BROKER_LOCK = threading.RLock()
 
 
 def angel_window(n=None):
@@ -120,7 +123,8 @@ def candidates(ot, spot, cfg):
         k = float(x["strike"]) / 100
         if (k <= spot if ot == "PE" else k >= spot) and abs(k - spot) <= 1500:
             c.append(dict(symbol=x["symbol"], token=x["token"], strike=k, type=ot, expiry=exp,
-                          lot=int(x["lotsize"]), exchange=spec["exchange"]))
+                          lot=int(x["lotsize"]), exchange=spec["exchange"],
+                          tick_size=float(x.get("tick_size") or 0) / 100))
     px = ltps(c)
     for l in c: l["px"] = px.get(l["token"], 0)
     return [l for l in c if l["px"] > 0]
@@ -131,6 +135,9 @@ def pick_legs(side, spot, cfg, fixed=None):
     c = candidates(ot, spot, cfg)
     if fixed:                                      # ORB-2: short leg chosen at 9:20, refresh its price
         sh = dict(fixed); sh["px"] = ltps([sh])[sh["token"]]
+        if not sh.get("tick_size"):
+            match = next((leg for leg in c if leg["token"] == sh["token"]), None)
+            if match: sh["tick_size"] = match["tick_size"]
     else:
         sh = min(c, key=lambda l: abs(l["px"] - cfg["premium"]))
     far = [l for l in c if (l["strike"] < sh["strike"] if ot == "PE" else l["strike"] > sh["strike"])]
@@ -178,34 +185,64 @@ class Strat:
                    call_high=None, put_high=None, call_buffer=None, put_buffer=None,
                    option_candle_time="", live=None, positions={}, msg="", done=False, done_options=[], picks=None)
 
-    def enter(s, side, c, n, fixed=None):
+    def enter(s, side, c, n, fixed=None, signal_info=None):
         cfg, S = s.cfg, s.S
         fx = fixed or (S["picks"]["PE" if side == "buy" else "CE"] if s.pre and S["picks"] else None)
         sh, hg = pick_legs(side, c["open"], cfg, fx)
         qty = cfg["lots"] * sh["lot"]
-        if cfg["mode"] == "live": order(hg, "BUY", qty); order(sh, "SELL", qty)   # hedge first
+        if cfg["mode"] == "live" and (not sa or sh.get("tick_size", 0) <= 0 or cfg["sl_pct"] <= 0 or qty <= 0):
+            raise RuntimeError("Live entry requires a broker session and a valid option tick size")
+        if cfg["mode"] == "live" and live_execution_blocked():
+            raise RuntimeError("Reconcile the outstanding live position before opening another")
         trade = dict(side=side, idx_entry=c["open"], entry_ts=c["time"], entry_time=n.strftime("%H:%M:%S"),
                      sl=round(sh["px"] * (1 + cfg["sl_pct"] / 100), 2), short=sh, hedge=hg,
                      qty=qty, lots=cfg["lots"], mode=cfg["mode"])
-        if s.pre:
-            ot = (fx or sh).get("type", sh["type"])
-            S["positions"][ot] = trade
-            if ot not in S["done_options"]: S["done_options"].append(ot)
-            S["done"] = len(S["done_options"]) >= 2
-        else:
-            S["trade"] = trade
-            S["done"] = True
-        S["status"] = side
+        if signal_info: trade.update(signal_info)
+        if cfg["mode"] == "live":
+            trade["broker"] = dict(phase="HEDGE_SEND", sl_pct=cfg["sl_pct"], short_qty=0,
+                                  hedge_qty=0, closed_short=0, short_buy_value=0)
+        with BROKER_LOCK:
+            if cfg["mode"] == "live" and live_execution_blocked():
+                raise RuntimeError("Reconcile the outstanding live position before opening another")
+            if s.pre:
+                ot = (fx or sh).get("type", sh["type"])
+                S["positions"][ot] = trade
+                if ot not in S["done_options"]: S["done_options"].append(ot)
+                S["done"] = len(S["done_options"]) >= 2
+            else:
+                S["trade"] = trade
+                S["done"] = True
+            S["status"] = side
+        if cfg["mode"] == "live":
+            save()
 
-    def exit_trade(s, reason, idx_px, n, option_type=None):
+    def exit_trade(s, reason, idx_px, n, option_type=None, broker_result=None):
+        with BROKER_LOCK:
+            return s._exit_trade(reason, idx_px, n, option_type, broker_result)
+
+    def _exit_trade(s, reason, idx_px, n, option_type=None, broker_result=None):
         S = s.S
+        if (s.pre and option_type not in S["positions"]) or (not s.pre and not S["trade"]):
+            return
         t = S["positions"][option_type] if s.pre else S["trade"]
-        px = ltps([t["short"], t["hedge"]])
-        sx, hx = px[t["short"]["token"]], px[t["hedge"]["token"]]
-        if t["mode"] == "live": order(t["short"], "BUY", t["qty"]); order(t["hedge"], "SELL", t["qty"])
-        pts = (t["short"]["px"] - sx) + (hx - t["hedge"]["px"]) - s.cfg["cost"]
-        t.update(short_exit=sx, hedge_exit=hx, idx_exit=round(idx_px, 2), reason=reason,
-                 exit_time=n.strftime("%H:%M:%S"), pts=round(pts, 2), pnl=round(pts * t["qty"], 2))
+        if t["mode"] == "live" and t.get("broker") and broker_result is None:
+            t["broker"]["exit_requested"] = reason
+            t["broker"].setdefault("reason", reason)
+            save()
+            return
+        if broker_result is not None:
+            sx, hx = broker_result.get("short_exit", 0), broker_result.get("hedge_exit", 0)
+            sq, hq = broker_result["short_qty"], broker_result["hedge_qty"]
+            pnl = (t["short"]["px"] - sx) * sq + (hx - t["hedge"]["px"]) * hq - s.cfg["cost"] * sq
+            pts = pnl / (sq or hq)
+        else:
+            px = ltps([t["short"], t["hedge"]])
+            sx, hx = px[t["short"]["token"]], px[t["hedge"]["token"]]
+            if t["mode"] == "live": order(t["short"], "BUY", t["qty"]); order(t["hedge"], "SELL", t["qty"])
+            pts = (t["short"]["px"] - sx) + (hx - t["hedge"]["px"]) - s.cfg["cost"]
+            pnl = pts * t["qty"]
+        t.update(short_exit=sx, hedge_exit=hx, idx_exit=round(idx_px, 2) if idx_px is not None else None, reason=reason,
+                 exit_time=n.strftime("%H:%M:%S"), pts=round(pts, 2), pnl=round(pnl, 2))
         S["trades"].append(t)
         TRADE_HISTORY.append(dict(t))
         save_trade_history()
@@ -261,8 +298,8 @@ class Strat:
                         closed_after_range = [c for c in candles if end <= c["hm"] < hm]
                         signal = next((c for c in closed_after_range if buffer is not None and c["close"] < buffer), None)
                         if signal:
-                            s.enter("sell", cs[-1], n, S["picks"][ot])
-                            S["positions"][ot].update(signal_option=ot, signal_candle_time=signal["hm"], option_buffer=buffer)
+                            s.enter("sell", cs[-1], n, S["picks"][ot],
+                                    dict(signal_option=ot, signal_candle_time=signal["hm"], option_buffer=buffer))
             else:
                 rc = [c for c in cs if c["hm"] < end]
                 if rc:
@@ -290,7 +327,7 @@ class Strat:
                     sp, h = px[t["short"]["token"]], px[t["hedge"]["token"]]
                     if hm >= cfg["exit_time"]:
                         s.exit_trade("TIME", cs[-1]["close"], n, ot)
-                    elif sp >= t["sl"]:
+                    elif stop_fallback_due(t, sp):
                         s.exit_trade("SL", cs[-1]["close"], n, ot)
                     else:
                         S["live"][ot] = dict(short=sp, hedge=h,
@@ -302,15 +339,80 @@ class Strat:
             if t:
                 if hm >= cfg["exit_time"]: return s.exit_trade("TIME", cs[-1]["close"], n)
                 px = ltps([t["short"], t["hedge"]]); sp, h = px[t["short"]["token"]], px[t["hedge"]["token"]]
-                if sp >= t["sl"]: return s.exit_trade("SL", cs[-1]["close"], n)
+                if stop_fallback_due(t, sp): return s.exit_trade("SL", cs[-1]["close"], n)
                 S["live"] = dict(short=sp, hedge=h, pnl=round(((t["short"]["px"] - sp) + (h - t["hedge"]["px"]) - cfg["cost"]) * t["qty"], 2))
 
 
 ST = {"A": Strat("A", {}), "B": Strat("B", dict(premium=60, hedge=5, cutoff="14:00", pick_time="09:20"), pre=True)}
 
 
+def active_trades(state):
+    return ([state["trade"]] if state.get("trade") else []) + list((state.get("positions") or {}).values())
+
+
+def live_execution_blocked():
+    return any(t.get("mode") == "live" and (not t.get("broker") or t["broker"]["phase"] == "ATTENTION")
+               for s in ST.values() for t in active_trades(s.S))
+
+
+def stop_fallback_due(trade, price):
+    b = trade.get("broker")
+    if not b:
+        return price >= trade["sl"]
+    # The broker worker handles triggered and unfilled stop-limit orders.
+    return False
+
+
+def manage_broker_orders(n):
+    tracked = [(s, t) for s in ST.values() for t in active_trades(s.S) if t.get("broker")]
+    if not tracked or not sa or not angel_window(n):
+        return
+    book = None
+    for s, t in tracked:
+        b = t["broker"]
+        if s.S["date"] != str(n.date()) and b["phase"] != "ATTENTION":
+            broker.attention(t, "Position carried across dates. Reconcile with the broker.", save)
+        if b["phase"] == "ATTENTION":
+            s.S["msg"] = "Broker attention required: " + b.get("message", "Reconcile at the broker.")
+            continue
+        if n.strftime("%H:%M") >= s.cfg["exit_time"]:
+            b.setdefault("exit_requested", "TIME")
+            b.setdefault("reason", "TIME")
+        if b["phase"] != "DONE" and not b["phase"].endswith("_SEND"):
+            if book is None:
+                try:
+                    response = sa.orderBook()
+                    if response.get("status") is not True or not isinstance(response.get("data"), list):
+                        raise RuntimeError("Order book unavailable")
+                    book = response["data"]
+                except Exception:
+                    s.S["msg"] = "Broker order book unavailable. Check broker orders."
+                    continue
+            broker.advance(sa, t, book, save)
+        # Submit the next order immediately after a confirmed fill.
+        for _ in range(2):
+            if not b["phase"].endswith("_SEND"):
+                break
+            broker.advance(sa, t, [], save)
+        if b["phase"] == "ATTENTION":
+            s.S["msg"] = "Broker attention required: " + b.get("message", "Reconcile at the broker.")
+        if b["phase"] == "DONE":
+            ot = next((k for k, v in s.S["positions"].items() if v is t), None) if s.pre else None
+            if b["hedge_qty"]:
+                s.exit_trade(b.get("reason", "SL"), None, n, ot, broker_result=b)
+            elif s.pre:
+                s.S["positions"].pop(ot, None)
+            else:
+                s.S["trade"] = None
+            save()
+
+
 def save():
-    json.dump({k: dict(S=v.S, cfg=v.cfg) for k, v in ST.items()}, open(STATE_FILE, "w"))
+    with BROKER_LOCK, SAVE_LOCK:
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({k: dict(S=v.S, cfg=v.cfg) for k, v in ST.items()}, f)
+        os.replace(tmp, STATE_FILE)
 
 
 def save_trade_history():
@@ -332,11 +434,16 @@ def load():
                     v.cfg["premium"] = INSTRUMENTS[instrument]["premium"]
                     v.cfg["hedge"] = INSTRUMENTS[instrument]["hedge"]
                 v.cfg["mode"] = "paper"      # always restart in paper
-                if d[k]["S"]["date"] == str(now().date()):
+                if d[k]["S"]["date"] == str(now().date()) or any(t.get("mode") == "live" for t in active_trades(d[k]["S"])):
                     v.S = d[k]["S"]
                     v.S.setdefault("call_high", None); v.S.setdefault("put_high", None)
                     v.S.setdefault("done_options", [])
                     v.S.setdefault("positions", {})
+                    for trade in active_trades(v.S):
+                        b = trade.get("broker") or {}
+                        if trade.get("mode") == "live" and b.get("phase", "").startswith(("HEDGE_", "SHORT_")) and not b["phase"].startswith("HEDGE_EXIT_"):
+                            b.setdefault("exit_requested", "RECOVERY")
+                            b.setdefault("reason", "ENTRY_ABORTED")
                     if v.pre:
                         v.S.setdefault("trade", None)
                         if v.S.get("trade"):
@@ -382,6 +489,9 @@ def loop():
         for s in ST.values():
             try:
                 if s.S["date"] != str(n.date()):
+                    if any(t.get("mode") == "live" for t in active_trades(s.S)):
+                        s.S["msg"] = "An earlier live position requires broker reconciliation."
+                        continue
                     s.reset(str(n.date()))
                 if cs:
                     if s.S["msg"].startswith("Error"): s.S["msg"] = ""
@@ -398,6 +508,25 @@ def loop():
             except Exception as e:
                 s.S["msg"] = f"Error: {type(e).__name__}: {e}"
         save(); time.sleep(5)
+
+
+def broker_loop():
+    while True:
+        try:
+            with BROKER_LOCK:
+                manage_broker_orders(now())
+        except Exception:
+            for s in ST.values():
+                if any(t.get("broker") for t in active_trades(s.S)):
+                    s.S["msg"] = "Broker order monitoring failed. Check the broker order book."
+        # Angel One limits order-book requests to one per second.
+        time.sleep(1.2)
+
+
+def start_background():
+    load()
+    threading.Thread(target=broker_loop, daemon=True, name="orb-broker-orders").start()
+    threading.Thread(target=loop, daemon=True, name="orb-polling").start()
 
 
 app = Flask(__name__)
@@ -485,5 +614,5 @@ def login():
 
 
 if __name__ == "__main__":
-    load(); threading.Thread(target=loop, daemon=True).start()
+    start_background()
     app.run(host="127.0.0.1", port=5000)
