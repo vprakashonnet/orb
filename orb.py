@@ -162,13 +162,13 @@ def get_candles(n, exchange="NSE", symboltoken="99926000"):
                  fromdate=n.strftime("%Y-%m-%d 09:15"), todate=minute)))
     except Exception:
         for key in sorted(CANDLE_CACHE, reverse=True):
-            if key[:2] == (exchange, symboltoken):
+            if key[:2] == (exchange, symboltoken) and key[2][:10] == n.strftime("%Y-%m-%d"):
                 return CANDLE_CACHE[key]
         raise
     out = []
     for c in r["data"] or []:
         t = dt.datetime.fromisoformat(c[0])
-        out.append(dict(time=int(t.timestamp()) + 19800, hm=t.strftime("%H:%M"),
+        out.append(dict(time=int(t.timestamp()) + 19800, date=t.strftime("%Y-%m-%d"), hm=t.strftime("%H:%M"),
                         open=c[1], high=c[2], low=c[3], close=c[4]))
     CANDLE_CACHE[cache_key] = out
     return out
@@ -183,7 +183,7 @@ class Strat:
         s.S = dict(date=d, status="waiting", range=None, buy=None, sell=None, trade=None,
                    trades=[], candles=[], call_candles=[], put_candles=[], call_low=None, put_low=None,
                    call_high=None, put_high=None, call_buffer=None, put_buffer=None,
-                   option_candle_time="", live=None, positions={}, msg="", done=False, done_options=[], picks=None)
+                   option_candle_time="", signal_cursor={}, live=None, positions={}, msg="", done=False, done_options=[], picks=None)
 
     def enter(s, side, c, n, fixed=None, signal_info=None):
         cfg, S = s.cfg, s.S
@@ -243,6 +243,8 @@ class Strat:
             pnl = pts * t["qty"]
         t.update(short_exit=sx, hedge_exit=hx, idx_exit=round(idx_px, 2) if idx_px is not None else None, reason=reason,
                  exit_time=n.strftime("%H:%M:%S"), pts=round(pts, 2), pnl=round(pnl, 2))
+        if t.get("broker", {}).get("orders"):
+            t["broker"]["fill_log_status"] = "pending"
         S["trades"].append(t)
         TRADE_HISTORY.append(dict(t))
         save_trade_history()
@@ -295,8 +297,18 @@ class Strat:
                         ("PE", S["put_buffer"], S["put_candles"]),
                     ):
                         if ot in S["done_options"]: continue
-                        closed_after_range = [c for c in candles if end <= c["hm"] < hm]
-                        signal = next((c for c in closed_after_range if buffer is not None and c["close"] < buffer), None)
+                        completed = [c for c in candles if c.get("date") == str(n.date()) and c["hm"] < hm]
+                        if not completed: continue
+                        latest = max(completed, key=lambda c: c["time"])
+                        expected = (n - dt.timedelta(minutes=1)).strftime("%H:%M")
+                        if latest["hm"] != expected: continue
+                        cursors = S.setdefault("signal_cursor", {})
+                        previous = cursors.get(ot)
+                        if previous is not None and latest["time"] <= previous: continue
+                        cursors[ot] = latest["time"]
+                        # Seed on login and after gaps. Only the next completed minute can enter.
+                        if previous is None or latest["time"] - previous != 60: continue
+                        signal = latest if end <= latest["hm"] < hm and buffer is not None and latest["close"] < buffer else None
                         if signal:
                             s.enter("sell", cs[-1], n, S["picks"][ot],
                                     dict(signal_option=ot, signal_candle_time=signal["hm"], option_buffer=buffer))
@@ -325,6 +337,7 @@ class Strat:
                 px = ltps(active_legs)
                 for ot, t in list(positions.items()):
                     sp, h = px[t["short"]["token"]], px[t["hedge"]["token"]]
+                    t["marks"] = dict(short=sp, hedge=h, observed_at=broker.timestamp())
                     if hm >= cfg["exit_time"]:
                         s.exit_trade("TIME", cs[-1]["close"], n, ot)
                     elif stop_fallback_due(t, sp):
@@ -339,6 +352,7 @@ class Strat:
             if t:
                 if hm >= cfg["exit_time"]: return s.exit_trade("TIME", cs[-1]["close"], n)
                 px = ltps([t["short"], t["hedge"]]); sp, h = px[t["short"]["token"]], px[t["hedge"]["token"]]
+                t["marks"] = dict(short=sp, hedge=h, observed_at=broker.timestamp())
                 if stop_fallback_due(t, sp): return s.exit_trade("SL", cs[-1]["close"], n)
                 S["live"] = dict(short=sp, hedge=h, pnl=round(((t["short"]["px"] - sp) + (h - t["hedge"]["px"]) - cfg["cost"]) * t["qty"], 2))
 
@@ -416,10 +430,58 @@ def save():
 
 
 def save_trade_history():
-    tmp = TRADE_HISTORY_FILE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(TRADE_HISTORY, f, indent=2)
-    os.replace(tmp, TRADE_HISTORY_FILE)
+    with SAVE_LOCK:
+        tmp = TRADE_HISTORY_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(TRADE_HISTORY, f, indent=2)
+        os.replace(tmp, TRADE_HISTORY_FILE)
+
+
+def collect_fill_logs():
+    """Enrich completed trades from today's broker trade book without delaying exits."""
+    today = str(now().date())
+    with SAVE_LOCK:
+        pending = [t for t in TRADE_HISTORY if t.get("broker", {}).get("fill_log_status") == "pending"]
+        changed = False
+        for t in pending:
+            if t["broker"].get("execution_date") != today:
+                t["broker"]["fill_log_status"] = "unavailable"
+                changed = True
+        pending = [t for t in pending if t["broker"]["fill_log_status"] == "pending"]
+        if changed: save_trade_history()
+    if not pending or not sa or not angel_window(): return
+    response = sa.tradeBook()
+    if not isinstance(response, dict) or response.get("status") is not True or not isinstance(response.get("data"), list):
+        return
+    rows = response["data"]
+    with SAVE_LOCK:
+        changed = False
+        for t in pending:
+            orders = t["broker"]["orders"]
+            complete = True
+            for record in orders.values():
+                expected = record.get("filled_quantity", 0)
+                if not expected: continue
+                matches = [r for r in rows if str(r.get("orderid")) == record.get("order_id")]
+                fills = [dict(fill_id=str(r.get("fillid") or ""), quantity=int(float(r.get("fillsize") or 0)),
+                              price=float(r.get("fillprice") or 0), broker_fill_time=r.get("filltime") or None)
+                         for r in matches]
+                if sum(f["quantity"] for f in fills) != expected or any(not f["broker_fill_time"] for f in fills):
+                    complete = False
+                if fills and record.get("fills") != fills:
+                    record["fills"] = fills
+                    changed = True
+            if complete:
+                t["broker"]["fill_log_status"] = "complete"
+                changed = True
+        if changed: save_trade_history()
+
+
+def fill_log_loop():
+    while True:
+        try: collect_fill_logs()
+        except Exception: pass  # Retry on the next pass without delaying order management.
+        time.sleep(30)
 
 
 def load():
@@ -439,6 +501,7 @@ def load():
                     v.S.setdefault("call_high", None); v.S.setdefault("put_high", None)
                     v.S.setdefault("done_options", [])
                     v.S.setdefault("positions", {})
+                    if v.pre: v.S["signal_cursor"] = {}
                     for trade in active_trades(v.S):
                         b = trade.get("broker") or {}
                         if trade.get("mode") == "live" and b.get("phase", "").startswith(("HEDGE_", "SHORT_")) and not b["phase"].startswith("HEDGE_EXIT_"):
@@ -476,6 +539,13 @@ def load():
             save_trade_history()
         except Exception:
             pass
+    # Share the history's execution details with today's dashboard after a restart.
+    history_by_key = {(t.get("entry_ts"), (t.get("short") or {}).get("token"), t.get("exit_time")): t for t in TRADE_HISTORY}
+    for s in ST.values():
+        for t in s.S["trades"]:
+            key = (t.get("entry_ts"), (t.get("short") or {}).get("token"), t.get("exit_time"))
+            saved = history_by_key.get(key)
+            if saved and saved.get("broker"): t["broker"] = saved["broker"]
 
 
 def loop():
@@ -526,6 +596,7 @@ def broker_loop():
 def start_background():
     load()
     threading.Thread(target=broker_loop, daemon=True, name="orb-broker-orders").start()
+    threading.Thread(target=fill_log_loop, daemon=True, name="orb-fill-log").start()
     threading.Thread(target=loop, daemon=True, name="orb-polling").start()
 
 
@@ -609,6 +680,8 @@ def login():
     except Exception as e:
         return jsonify(ok=False, msg=f"{type(e).__name__}: {e}"), 401
     sa, CLIENT = s, d["client_id"].strip()
+    with BROKER_LOCK:
+        ST["B"].S["signal_cursor"] = {}
     threading.Thread(target=warm_chain, daemon=True, name="scrip-master-load").start()
     return jsonify(ok=True)
 

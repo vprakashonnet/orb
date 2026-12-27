@@ -51,7 +51,7 @@ main.settingsHidden{grid-template-columns:1fr}
 <main><div>
 <div class="card"><h3 id="chartTitle">Nifty 50 · 1-min</h3><div id="chart"><div id="chartNifty" style="position:relative"></div><div id="chartCall"></div><div id="chartPut"></div><div id="chartLegend"><span class="legendItem"><span class="legendLine range"></span>Range</span><span class="legendItem"><span class="legendLine buy"></span>Buy line</span><span class="legendItem"><span class="legendLine sell"></span>Sell line</span><span class="legendItem"><span class="legendLine entry"></span>Entry</span><span class="legendItem"><span class="legendLine stop"></span>Stop-loss</span></div><div id="chartStatus">Loading chart...</div></div></div>
 <div class="card"><h3>Open position</h3><div id="pos">No open trade</div></div>
-<div class="card"><h3>Today's trades</h3><table id="trades"></table><p>Total: <b id="total">0</b></p></div>
+<div class="card"><h3>Today's trades</h3><table id="trades"></table><p>Total: <b id="total">0</b></p><div id="executionLogs"></div></div>
 </div>
 <div class="card" id="settingsCard"><h3>Settings</h3><div id="settingsFields">
 <label>Opening range (min)<input id="or_minutes" type="number"></label>
@@ -100,6 +100,26 @@ function brokerStatus(p){
  const phase=p.broker.phase;
  const label=phase==='PROTECTED'?'Stop order accepted':phase==='ATTENTION'?'Attention required':phase.replaceAll('_',' ').toLowerCase();
  return '<br>Broker status: <b>'+label+'</b>';
+}
+function renderExecutionLogs(trades){
+ const container=document.getElementById('executionLogs');
+ const expanded=new Set(Array.from(container.querySelectorAll('details[open]'),d=>d.dataset.key));
+ container.replaceChildren();
+ for(const trade of trades){
+  const b=trade.broker;if(!b?.orders)continue;
+  const details=document.createElement('details'),summary=document.createElement('summary');
+  details.dataset.key=trade.entry_ts+'-'+trade.short.token;details.open=expanded.has(details.dataset.key);
+  summary.textContent='Execution details · '+trade.entry_time+' · '+trade.short.strike+trade.short.type+' · '+(b.fill_log_status||'pending');
+  details.append(summary);
+  for(const [leg,o] of Object.entries(b.orders)){
+   const line=document.createElement('p');
+   const fills=(o.fills||[]).map(f=>`${f.quantity} @ ₹${f.price} (${f.broker_fill_time||'time unavailable'})`).join(', ');
+   line.textContent=leg+' · '+(o.status||'pending')+' · submitted '+(o.submitted_at||'unavailable')+
+    ' · fills '+(fills||o.broker_fill_time||'pending')+' · slippage '+(o.adverse_slippage_per_unit??'unavailable');
+   details.append(line);
+  }
+  container.append(details);
+ }
 }
 function pl(p,c,t,lineStyle=0,s=2){if(chartReady)lines.push(cs.createPriceLine({price:p,color:c,lineWidth:s,lineStyle,axisLabelVisible:true,title:t}))}
 function toggleSettings(){
@@ -219,6 +239,7 @@ async function refresh(){
  if(cur==='B'){const ps=Object.entries(S.positions||{}),ls=S.live||{};document.getElementById('pos').innerHTML=ps.length?ps.map(([ot,p])=>{const L=ls[ot];return `<b>${ot==='CE'?'Call':'Put'}</b> · ${p.lots} lot(s) · ${p.mode}<br>SELL ${p.short.strike} ${p.short.type} @ ${p.short.px} → <b>${L?L.short:'…'}</b><br>BUY ${p.hedge.strike} ${p.hedge.type} @ ${p.hedge.px} → <b>${L?L.hedge:'…'}</b><br>Stop-loss: <b>${p.sl.toFixed(2)}</b>${brokerStatus(p)}<br>Open P&L: <b>${L?L.pnl:'…'}</b>`}).join('<hr>'):'No open trade'+(S.picks?'<br>9:20 picks: SELL '+S.picks.PE.strike+' Put @ '+S.picks.PE.px+' / SELL '+S.picks.CE.strike+' Call @ '+S.picks.CE.px:'');}
  document.getElementById('trades').innerHTML='<tr><th>Time</th><th>Side</th><th>Short</th><th>Hedge</th><th>Exit</th><th>Pts</th><th>P&L</th></tr>'+
   S.trades.map(x=>`<tr><td>${x.entry_time}</td><td>${x.side}</td><td>${x.short.strike}${x.short.type}</td><td>${x.hedge.strike}${x.hedge.type}</td><td>${x.reason} ${x.exit_time}</td><td>${x.pts}</td><td class="${x.pnl>=0?'pos':'neg'}">${x.pnl}</td></tr>`).join('');
+ renderExecutionLogs(S.trades);
  const tt=document.getElementById('total');tt.textContent=d.total;tt.className=d.total>=0?'pos':'neg';
 }
 async function saveCfg(){const b={};ids.forEach(k=>{if(k!=='pick_time'||cur==='B')b[k]=document.getElementById(k).value;});

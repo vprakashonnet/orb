@@ -4,11 +4,49 @@ Order submissions are never retried after an ambiguous response. The saved
 SENDING state requires manual reconciliation if the process stops mid-request.
 """
 import time
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING
 
 
 TERMINAL = {"complete", "completed", "executed", "rejected", "cancelled", "canceled"}
 STOP_FILL_GRACE_SECONDS = 3
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def timestamp():
+    return datetime.now(IST).isoformat(timespec="milliseconds")
+
+
+def order_record(trade, kind, params):
+    marks = trade.get("marks") or {}
+    reference, source = {
+        "HEDGE": (trade["hedge"]["px"], "entry quote"),
+        "SHORT": (trade["short"]["px"], "entry quote"),
+        "STOP": (trade["sl"], "stop trigger"),
+        "COVER": (marks.get("short"), "last observed quote"),
+        "HEDGE_EXIT": (marks.get("hedge"), "last observed quote"),
+    }[kind]
+    return dict(side=params["transactiontype"], order_type=params["ordertype"],
+                quantity=int(params["quantity"]), submitted_at=timestamp(),
+                reference_price=reference, reference_source=source if reference is not None else None,
+                reference_observed_at=marks.get("observed_at") if source == "last observed quote" and reference is not None else None,
+                trigger_price=params.get("triggerprice"), limit_price=params.get("price"))
+
+
+def observe_order(record, row):
+    filled = int(float(row.get("filledshares") or 0))
+    average = float(row.get("averageprice") or 0)
+    ref = record.get("reference_price")
+    slip = None if not filled or not average or ref is None else round(
+        average - ref if record["side"] == "BUY" else ref - average, 4)
+    snapshot = dict(status=str(row.get("orderstatus") or row.get("status") or ""), filled_quantity=filled,
+                    average_fill_price=average if filled else None, adverse_slippage_per_unit=slip,
+                    broker_fill_time=row.get("filltime") or None,
+                    broker_exchange_update_time=row.get("exchorderupdatetime") or None)
+    if any(record.get(k) != v for k, v in snapshot.items()):
+        record.update(snapshot, observed_at=timestamp())
+        return True
+    return False
 
 
 def round_up_tick(value, tick):
@@ -112,6 +150,8 @@ def advance(client, trade, book, save):
             params = parameters(trade["hedge"], "SELL", b["hedge_qty"])
         else:
             return False
+        record = b.setdefault("orders", {})[kind] = order_record(trade, kind, params)
+        b["execution_date"] = record["submitted_at"][:10]
         b["phase"] = kind + "_SENDING"
         save()
         try:
@@ -120,6 +160,7 @@ def advance(client, trade, book, save):
             attention(trade, "Order response unknown. Check the broker order book before trading.", save)
             return False
         if isinstance(result, dict) and result.get("status") is False:
+            record.update(status="rejected", response_at=timestamp())
             settle(trade, kind, 0, 0, save)
             return False
         order_id = ((result or {}).get("data") or {}).get("orderid")
@@ -127,6 +168,7 @@ def advance(client, trade, book, save):
             attention(trade, "Order ID missing. Check the broker order book before trading.", save)
             return False
         b[kind + "_id"] = str(order_id)
+        record.update(order_id=str(order_id), acknowledged_at=timestamp())
         b.update(phase=kind + "_WAIT", since=time.time())
         save()
         return False
@@ -150,6 +192,9 @@ def advance(client, trade, book, save):
         return False
     filled = int(float(row.get("filledshares") or 0))
     average = float(row.get("averageprice") or 0)
+    record = b.setdefault("orders", {}).setdefault(kind, {})
+    if record and observe_order(record, row):
+        save()
     if status in TERMINAL:
         settle(trade, kind, filled, average, save)
         return b["phase"] == "DONE"

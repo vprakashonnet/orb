@@ -7,3 +7,7 @@ The dashboard shows the broker order phase. `Stop order accepted` means the orde
 An uncertain submission, cancellation or incomplete exit puts the trade in `Attention required`. Check the broker order book and positions before taking any action. Do not submit another buy until you know whether the existing stop or cover filled. The worker will not retry an ambiguous order automatically.
 
 Paper trades retain the existing simulated stop behavior. Existing live trades created before this change have no tracked broker stop. Reconcile them at the broker before using the new workflow. The broker API and exchange must accept stop-limit orders for the selected instrument and account.
+
+The trade history records submission and acknowledgement times, order status, average fill price and adverse slippage against the recorded reference when available. A separate worker retrieves individual fills and their broker reported times from the current day’s trade book. The dashboard shows these under execution details. Missing fill times remain pending until the next attempt, and become unavailable after the trading date changes.
+
+ORB-2 seeds its candle cursor after login or a data gap. Only a newly completed one minute candle can trigger an entry. If the next expected candle is missing, the cursor is seeded again when data resumes.
