@@ -159,7 +159,7 @@ def ltps(legs):
     for exchange, toks in grouped.items():
         for i in range(0, len(toks), 50):
             chunk = toks[i:i + 50]
-        r = smart_call("LTP", lambda ex=exchange, ch=chunk: sa.getMarketData("LTP", {ex: ch}), retries=1)
+            r = smart_call("LTP", lambda ex=exchange, ch=chunk: sa.getMarketData("LTP", {ex: ch}), retries=1)
             for f in r["data"]["fetched"]:
                 out[str(f["symbolToken"])] = float(f["ltp"])
     return out
