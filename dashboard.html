@@ -49,7 +49,7 @@ main.settingsHidden{grid-template-columns:1fr}
 <label class="sw" style="margin:0 0 0 auto"><input type="checkbox" id="live"> <span id="modeTxt">PAPER</span></label>
 <span id="msg"></span></header>
 <main><div>
-<div class="card"><h3 id="chartTitle">Nifty 50 · 1-min</h3><div id="chart"><div id="chartNifty" style="position:relative"></div><div id="chartCall"></div><div id="chartPut"></div><div id="chartLegend"><span class="legendItem"><span class="legendLine range"></span>Range</span><span class="legendItem"><span class="legendLine buy"></span>Buy line</span><span class="legendItem"><span class="legendLine sell"></span>Sell line</span><span class="legendItem"><span class="legendLine entry"></span>Entry</span><span class="legendItem"><span class="legendLine stop"></span>Stop-loss</span></div><div id="chartStatus">Loading chart...</div></div></div>
+<div class="card"><h3 id="chartTitle">Nifty 50 · 1-min</h3><div id="candleWarning" style="color:#ffb454;font-size:13px"></div><div id="chart"><div id="chartNifty" style="position:relative"></div><div id="chartCall"></div><div id="chartPut"></div><div id="chartLegend"><span class="legendItem"><span class="legendLine range"></span>Range</span><span class="legendItem"><span class="legendLine buy"></span>Buy line</span><span class="legendItem"><span class="legendLine sell"></span>Sell line</span><span class="legendItem"><span class="legendLine entry"></span>Entry</span><span class="legendItem"><span class="legendLine stop"></span>Stop-loss</span></div><div id="chartStatus">Loading chart...</div></div></div>
 <div class="card"><h3>Open position</h3><div id="pos">No open trade</div></div>
 <div class="card"><h3>Today's trades</h3><table id="trades"></table><p>Total: <b id="total">0</b></p><div id="executionLogs"></div></div>
 </div>
@@ -176,6 +176,8 @@ async function refresh(){
   ids.forEach(k=>{if(c[k]!==undefined&&(k!=='expiry'||!ex.disabled))document.getElementById(k).value=c[k];});inited=true;}
  document.getElementById('pickTimeField').style.display=cur==='B'?'block':'none';
  document.getElementById('tB').textContent='ORB-2 · '+(c.pick_time||'09:20')+' pick · NIFTY 60/5 · SENSEX 155/13';
+ const delayed=cur==='B'?Object.entries(S.candle_health||{}).filter(([,h])=>h.stale):[];
+ document.getElementById('candleWarning').textContent=delayed.map(([side,h])=>side+' candles delayed. Latest '+(h.latest||'unavailable')+(h.error?' · '+h.error:'')).join(' | ');
  if(cur==='B'){
   const instrument=S.instrument||(new Date().getDay()===3||new Date().getDay()===4?'SENSEX':'NIFTY');
   document.getElementById('chartTitle').textContent=S.picks

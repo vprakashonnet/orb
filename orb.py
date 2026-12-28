@@ -31,6 +31,12 @@ INSTRUMENTS = {
                    premium=155, hedge=13),
 }
 CANDLE_CACHE = {}
+CANDLE_FETCH_MINUTE = {}
+CANDLE_RETRY_AT = {}
+CANDLE_ERRORS = {}
+CANDLE_LOCK = threading.Lock()
+CANDLE_LAST_REQUEST = 0.0
+CANDLE_CACHE_DATE = ""
 EXPIRY_CACHE = {}
 TRADE_HISTORY = []
 CHAIN_LOCK = threading.Lock()
@@ -153,7 +159,7 @@ def ltps(legs):
     for exchange, toks in grouped.items():
         for i in range(0, len(toks), 50):
             chunk = toks[i:i + 50]
-            r = smart_call("LTP", lambda ex=exchange, ch=chunk: sa.getMarketData("LTP", {ex: ch}))
+        r = smart_call("LTP", lambda ex=exchange, ch=chunk: sa.getMarketData("LTP", {ex: ch}), retries=1)
             for f in r["data"]["fetched"]:
                 out[str(f["symbolToken"])] = float(f["ltp"])
     return out
@@ -196,27 +202,52 @@ def order(leg, side, qty):
 
 
 def get_candles(n, exchange="NSE", symboltoken="99926000"):
+    global CANDLE_LAST_REQUEST, CANDLE_CACHE_DATE
     minute = n.strftime("%Y-%m-%d %H:%M")
-    cache_key = (exchange, symboltoken, minute)
-    if cache_key in CANDLE_CACHE:
-        return CANDLE_CACHE[cache_key]
-
-    try:
-        r = smart_call("Candle data", lambda: sa.getCandleData(
-            dict(exchange=exchange, symboltoken=symboltoken, interval="ONE_MINUTE",
-                 fromdate=n.strftime("%Y-%m-%d 09:15"), todate=minute)))
-    except Exception:
-        for key in sorted(CANDLE_CACHE, reverse=True):
-            if key[:2] == (exchange, symboltoken) and key[2][:10] == n.strftime("%Y-%m-%d"):
-                return CANDLE_CACHE[key]
-        raise
-    out = []
-    for c in r["data"] or []:
-        t = dt.datetime.fromisoformat(c[0])
-        out.append(dict(time=int(t.timestamp()) + 19800, date=t.strftime("%Y-%m-%d"), hm=t.strftime("%H:%M"),
-                        open=c[1], high=c[2], low=c[3], close=c[4]))
-    CANDLE_CACHE[cache_key] = out
-    return out
+    key = (exchange, symboltoken)
+    expected = (n - dt.timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M")
+    def fresh(data):
+        return bool(data and data[-1].get("date", "") + " " + data[-1]["hm"] >= expected)
+    with CANDLE_LOCK:
+        if CANDLE_CACHE_DATE != n.strftime("%Y-%m-%d"):
+            CANDLE_CACHE.clear(); CANDLE_FETCH_MINUTE.clear(); CANDLE_RETRY_AT.clear(); CANDLE_ERRORS.clear()
+            CANDLE_CACHE_DATE = n.strftime("%Y-%m-%d")
+        cached = CANDLE_CACHE.get(key, [])
+        if CANDLE_FETCH_MINUTE.get(key) == minute and fresh(cached): return cached
+        if time.monotonic() < CANDLE_RETRY_AT.get(key, 0):
+            if cached: return cached
+            raise RuntimeError("Candle data is temporarily unavailable")
+        # Limit historical requests across index, call and put requests.
+        time.sleep(max(0, 1.1 - (time.monotonic() - CANDLE_LAST_REQUEST)))
+        CANDLE_LAST_REQUEST = time.monotonic()
+        try:
+            if not angel_window(): raise RuntimeError("Market data window closed")
+            r = sa.getCandleData(dict(exchange=exchange, symboltoken=symboltoken, interval="ONE_MINUTE",
+                                      fromdate=n.strftime("%Y-%m-%d 09:15"), todate=minute))
+            if not isinstance(r, dict) or r.get("status") is False:
+                message = str(r.get("message", "")) if isinstance(r, dict) else ""
+                raise RuntimeError("rate limit" if "rate" in message.lower() else "Broker rejected candle request")
+            out = []
+            for c in r.get("data") or []:
+                t = dt.datetime.fromisoformat(c[0])
+                out.append(dict(time=int(t.timestamp()) + 19800, date=t.strftime("%Y-%m-%d"), hm=t.strftime("%H:%M"),
+                                open=c[1], high=c[2], low=c[3], close=c[4]))
+            if out and (not cached or out[-1]["time"] >= cached[-1]["time"]):
+                cached = CANDLE_CACHE[key] = out
+            if not fresh(cached):
+                CANDLE_ERRORS[key] = "Broker returned delayed candles"
+                CANDLE_RETRY_AT[key] = time.monotonic() + 5
+            else:
+                CANDLE_ERRORS.pop(key, None)
+                CANDLE_RETRY_AT.pop(key, None)
+                CANDLE_FETCH_MINUTE[key] = minute
+        except Exception as e:
+            message = str(e).lower()
+            category = "Broker rate limit" if "rate" in message or "access denied" in message else "Candle request timed out" if "timeout" in message or "timed out" in message else "Candle request failed"
+            CANDLE_ERRORS[key] = category
+            CANDLE_RETRY_AT[key] = time.monotonic() + (15 if category == "Broker rate limit" else 10)
+            if not cached: raise RuntimeError("Candle request failed") from None
+        return cached
 
 
 class Strat:
@@ -320,22 +351,34 @@ class Strat:
             exchange = INSTRUMENTS[cfg["instrument"]]["exchange"]
             S["call_candles"] = get_candles(n, exchange, S["picks"]["CE"]["token"])
             S["put_candles"] = get_candles(n, exchange, S["picks"]["PE"]["token"])
-            S["option_candle_time"] = hm
+            expected = (n - dt.timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M")
+            health = {}
+            for side, field in (("CE", "call_candles"), ("PE", "put_candles")):
+                candles = S[field]
+                latest = (candles[-1].get("date", "") + " " + candles[-1]["hm"]) if candles else ""
+                key = (exchange, S["picks"][side]["token"])
+                health[side] = dict(latest=latest or None, stale=latest < expected, error=CANDLE_ERRORS.get(key))
+            S["candle_health"] = health
+            S["option_candle_time"] = hm if all(not h["stale"] for h in health.values()) else ""
         closed = [c for c in cs if c["hm"] < hm]
         if hm >= end and (s.pre or S["trade"] is None) and (s.pre or not S["done"]):
             if s.pre and S["picks"]:
                 call_range = [c for c in S["call_candles"] if pick_time <= c["hm"] < end]
                 put_range = [c for c in S["put_candles"] if pick_time <= c["hm"] < end]
                 option_buffer = float(cfg.get("option_buffer", 10))
-                if call_range:
+                if len({c["hm"] for c in call_range}) == 30:
                     S["call_high"] = round(max(c["high"] for c in call_range), 2)
                     S["call_low"] = round(min(c["low"] for c in call_range), 2)
                     S["call_buffer"] = round(S["call_low"] * (1 - option_buffer / 100), 2)
-                if put_range:
+                else:
+                    S["call_high"] = S["call_low"] = S["call_buffer"] = None
+                if len({c["hm"] for c in put_range}) == 30:
                     S["put_high"] = round(max(c["high"] for c in put_range), 2)
                     S["put_low"] = round(min(c["low"] for c in put_range), 2)
                     S["put_buffer"] = round(S["put_low"] * (1 - option_buffer / 100), 2)
-                S["status"] = "range ready"
+                else:
+                    S["put_high"] = S["put_low"] = S["put_buffer"] = None
+                S["status"] = "range ready" if S["call_buffer"] is not None and S["put_buffer"] is not None else "waiting for range candles"
                 if hm < cfg["cutoff"]:
                     for ot, buffer, candles in (
                         ("CE", S["call_buffer"], S["call_candles"]),
