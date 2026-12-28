@@ -2,7 +2,7 @@
 Log in on the dashboard with API key, client code, PIN and TOTP secret (kept in memory only).
 Run: pip install smartapi-python flask requests pyotp ; python orb.py ; open http://localhost:5000
 """
-import os, json, time, threading, datetime as dt, requests, hmac
+import os, json, time, threading, datetime as dt, requests, hmac, codecs
 from zoneinfo import ZoneInfo
 from flask import Flask, jsonify, request, send_from_directory, Response
 from SmartApi import SmartConnect
@@ -20,6 +20,8 @@ API_KEY = ""     # <- paste your Angel One API key here (keep this file private)
 sa = None        # set by /api/login; credentials are kept in memory only, never written to disk
 CLIENT = ""
 MASTER = []
+MASTER_STATUS = "waiting"
+MASTER_RETRY_AT = 0
 BASE = dict(or_minutes=30, buffer=40, premium=60, hedge=5, sl_pct=30, exit_time="15:15",
             cutoff="15:00", lots=1, expiry=0, mode="paper", cost=1.5, option_buffer=10)
 INSTRUMENTS = {
@@ -32,6 +34,7 @@ CANDLE_CACHE = {}
 EXPIRY_CACHE = {}
 TRADE_HISTORY = []
 CHAIN_LOCK = threading.Lock()
+MASTER_WARM_LOCK = threading.Lock()
 SAVE_LOCK = threading.RLock()
 BROKER_LOCK = threading.RLock()
 
@@ -62,38 +65,72 @@ def smart_call(label, func, retries=3, delay=15):
     raise RuntimeError(f"{label}: {last_error}")
 
 
+def stream_master(response):
+    """Read the JSON array incrementally, retaining only the instruments we use."""
+    decoder = json.JSONDecoder()
+    utf8 = codecs.getincrementaldecoder("utf-8-sig")()
+    buffer, position, started = "", 0, False
+    for chunk in response.iter_content(chunk_size=65536):
+        buffer = buffer[position:] + utf8.decode(chunk)
+        position = 0
+        while position < len(buffer):
+            if buffer[position].isspace() or (started and buffer[position] == ","):
+                position += 1
+                continue
+            if not started:
+                if buffer[position] != "[": raise ValueError("Invalid scrip master")
+                started = True
+                position += 1
+                continue
+            if buffer[position] == "]": return
+            try: item, end = decoder.raw_decode(buffer, position)
+            except json.JSONDecodeError:
+                if len(buffer) - position > 2_000_000: raise ValueError("Invalid scrip master record")
+                break
+            position = end
+            if isinstance(item, dict) and item.get("name") in INSTRUMENTS and item.get("instrumenttype") == "OPTIDX" and item.get("exch_seg") in ("NFO", "BFO"):
+                yield item
+    raise ValueError("Incomplete scrip master")
+
+
 def chain(cfg=None):
-    global MASTER
+    global MASTER, MASTER_STATUS, MASTER_RETRY_AT
     if not MASTER:
         with CHAIN_LOCK:
             if not MASTER:
                 if not angel_window():
                     raise RuntimeError("Scrip master is unavailable outside market hours")
-                m = None
+                if time.time() < MASTER_RETRY_AT:
+                    raise RuntimeError("Scrip master load failed. Retrying shortly")
+                MASTER_STATUS = "loading"
                 for url in URLS:
                     try:
-                        r = requests.get(url, timeout=15)
-                        if r.ok:
-                            m = r.json()
+                        with requests.get(url, timeout=(10, 30), stream=True) as r:
+                            r.raise_for_status()
+                            loaded = list(stream_master(r))
+                        if loaded:
+                            MASTER = loaded
+                            MASTER_STATUS = "ready"
                             break
-                    except requests.RequestException:
+                    except (requests.RequestException, ValueError):
                         continue
-                    except (json.JSONDecodeError, ValueError):
-                        continue
-                if m is None:
+                if not MASTER:
+                    MASTER_STATUS = "failed"
+                    MASTER_RETRY_AT = time.time() + 60
                     raise RuntimeError("Could not load Angel One scrip master")
-                MASTER = [x for x in m if x["name"] in INSTRUMENTS and x["instrumenttype"] == "OPTIDX"
-                          and x["exch_seg"] in ("NFO", "BFO")]
     name = (cfg or {}).get("instrument", "NIFTY")
     spec = INSTRUMENTS[name]
     return [x for x in MASTER if x["name"] == name and x["exch_seg"] == spec["exchange"]]
 
 
 def warm_chain():
+    if not MASTER_WARM_LOCK.acquire(blocking=False): return
     try:
-        chain()
-    except Exception:
-        pass
+        while sa and not MASTER and angel_window():
+            try: chain()
+            except Exception: time.sleep(60)
+    finally:
+        MASTER_WARM_LOCK.release()
 
 
 def expiries(cfg=None):
@@ -638,7 +675,7 @@ def state():
     try: ex = expiries(s.cfg)[:2] if MASTER else []
     except Exception as e: ex, expiry_error = [], f"{type(e).__name__}: {e}"
     else: expiry_error = ""
-    return jsonify(S=s.S, cfg=s.cfg, expiries=ex, logged_in=bool(sa), client=CLIENT, has_key=bool(API_KEY),
+    return jsonify(S=s.S, cfg=s.cfg, expiries=ex, master_status=MASTER_STATUS, logged_in=bool(sa), client=CLIENT, has_key=bool(API_KEY),
                    total=round(sum(t["pnl"] for t in s.S["trades"]), 2), expiry_error=expiry_error)
 
 

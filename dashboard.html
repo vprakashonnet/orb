@@ -170,8 +170,10 @@ async function refresh(){
  document.getElementById('msg').textContent=S.msg;
  document.getElementById('live').checked=c.mode==='live';document.getElementById('modeTxt').textContent=c.mode.toUpperCase();
  if(!inited||!document.activeElement.matches('input,select')){
-  const ex=document.getElementById('expiry');ex.innerHTML=d.expiries.map((e,i)=>`<option value="${i}">${i?'Next week':'This week'} (${e})</option>`).join('');
-  ids.forEach(k=>{if(c[k]!==undefined)document.getElementById(k).value=c[k];});inited=true;}
+  const ex=document.getElementById('expiry');ex.disabled=!d.expiries.length;
+  const expiryMessage=!d.logged_in?'Log into Angel One to load expiries':d.master_status==='failed'?'Expiry load failed. Retrying':'Loading expiries…';
+  ex.innerHTML=d.expiries.length?d.expiries.map((e,i)=>`<option value="${i}">${i?'Next week':'This week'} (${e})</option>`).join(''):`<option value="">${expiryMessage}</option>`;
+  ids.forEach(k=>{if(c[k]!==undefined&&(k!=='expiry'||!ex.disabled))document.getElementById(k).value=c[k];});inited=true;}
  document.getElementById('pickTimeField').style.display=cur==='B'?'block':'none';
  document.getElementById('tB').textContent='ORB-2 · '+(c.pick_time||'09:20')+' pick · NIFTY 60/5 · SENSEX 155/13';
  if(cur==='B'){
@@ -252,7 +254,7 @@ async function refresh(){
  renderExecutionLogs(S.trades);
  const tt=document.getElementById('total');tt.textContent=d.total;tt.className=d.total>=0?'pos':'neg';
 }
-async function saveCfg(){const b={};ids.forEach(k=>{if(k!=='pick_time'||cur==='B')b[k]=document.getElementById(k).value;});
+async function saveCfg(){const b={};ids.forEach(k=>{if((k!=='pick_time'||cur==='B')&&(k!=='expiry'||!document.getElementById(k).disabled))b[k]=document.getElementById(k).value;});
  const r=await fetch('/api/settings?s='+cur,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
  const j=await r.json();if(!r.ok){alert(j.msg||'Could not save settings');return;}inited=false;refresh();}
 document.getElementById('live').onchange=async e=>{
