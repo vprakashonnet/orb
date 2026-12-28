@@ -29,6 +29,7 @@ INSTRUMENTS = {
                    premium=155, hedge=13),
 }
 CANDLE_CACHE = {}
+EXPIRY_CACHE = {}
 TRADE_HISTORY = []
 CHAIN_LOCK = threading.Lock()
 SAVE_LOCK = threading.RLock()
@@ -96,8 +97,15 @@ def warm_chain():
 
 
 def expiries(cfg=None):
+    if not MASTER: chain(cfg)
+    name = (cfg or {}).get("instrument", "NIFTY")
+    today = now().date()
+    key = (name, today, id(MASTER))
+    if key in EXPIRY_CACHE: return EXPIRY_CACHE[key]
     d = lambda e: dt.datetime.strptime(e, "%d%b%Y").date()
-    return sorted({x["expiry"] for x in chain(cfg) if d(x["expiry"]) >= now().date()}, key=d)
+    dates = {x["expiry"] for x in chain(cfg)}
+    EXPIRY_CACHE[key] = sorted((e for e in dates if d(e) >= today), key=d)
+    return EXPIRY_CACHE[key]
 
 
 def ltps(legs):
