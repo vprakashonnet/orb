@@ -92,7 +92,7 @@ try{
 }catch(e){
  chartStatus.textContent='Chart unavailable: '+e.message;
 }
-let lines=[],inited=false,refreshSeq=0;
+let lines=[],inited=false,refreshSeq=0,refreshController=null,refreshTab=null;
 let cur='A';function tab(k){cur=k;inited=false;['A','B'].forEach(x=>document.getElementById('t'+x).className='tab'+(x==k?' on':''));refresh();}
 const ids=['or_minutes','buffer','option_buffer','pick_time','premium','hedge','sl_pct','exit_time','lots','expiry'];
 function brokerStatus(p){
@@ -140,18 +140,28 @@ function toggleSettings(){
  },50);
 }
 async function refresh(){
+ if(refreshController&&refreshTab===cur)return;
+ if(refreshController)refreshController.abort();
  const requestSeq=++refreshSeq,requestedTab=cur;
+ const controller=new AbortController();refreshController=controller;refreshTab=requestedTab;
+ const timeout=setTimeout(()=>controller.abort(),12000);
  let d,S,c;
  try{
-  d=await (await fetch('/api/state?s='+requestedTab)).json();
+  const response=await fetch('/api/state?s='+requestedTab,{signal:controller.signal,cache:'no-store'});
+  if(!response.ok)throw new Error('HTTP '+response.status);
+  d=await response.json();
   if(requestSeq!==refreshSeq||requestedTab!==cur)return;
   S=d.S;c=d.cfg;
  }catch(e){
   if(requestSeq!==refreshSeq||requestedTab!==cur)return;
+  const detail=e.name==='AbortError'?'request timed out':e.message||'connection failed';
   chartStatus.style.display='flex';
-  chartStatus.textContent='Unable to reach the dashboard server';
-  document.getElementById('msg').textContent='Unable to reach the dashboard server';
+  chartStatus.textContent='Dashboard request failed ('+detail+'). Retrying.';
+  document.getElementById('msg').textContent=chartStatus.textContent;
   return;
+ }finally{
+  clearTimeout(timeout);
+  if(refreshController===controller){refreshController=null;refreshTab=null;}
  }
  document.getElementById('username').textContent=d.logged_in?('User: '+d.client):'Not logged in';
  document.getElementById('login').style.display=d.logged_in?'none':'flex';
