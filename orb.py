@@ -718,7 +718,11 @@ def state():
     try: ex = expiries(s.cfg)[:2] if MASTER else []
     except Exception as e: ex, expiry_error = [], f"{type(e).__name__}: {e}"
     else: expiry_error = ""
-    return jsonify(S=s.S, cfg=s.cfg, expiries=ex, master_status=MASTER_STATUS, logged_in=bool(sa), client=CLIENT, has_key=bool(API_KEY),
+    spec = INSTRUMENTS.get(s.cfg.get("instrument", "NIFTY"), INSTRUMENTS["NIFTY"]) if s.pre else INSTRUMENTS["NIFTY"]
+    key = (spec["index_exchange"], spec["index_token"])
+    cached = CANDLE_CACHE.get(key, [])
+    data_status = dict(error=CANDLE_ERRORS.get(key), latest=cached[-1]["date"] + " " + cached[-1]["hm"] if cached else None)
+    return jsonify(S=s.S, cfg=s.cfg, expiries=ex, master_status=MASTER_STATUS, logged_in=bool(sa), client=CLIENT, has_key=bool(API_KEY), data_status=data_status,
                    total=round(sum(t["pnl"] for t in s.S["trades"]), 2), expiry_error=expiry_error)
 
 

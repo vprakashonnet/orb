@@ -167,7 +167,9 @@ async function refresh(){
  document.getElementById('login').style.display=d.logged_in?'none':'flex';
  document.getElementById('lkey').style.display=d.has_key?'none':'block';
  const st=document.getElementById('status');st.textContent=S.status;st.className='badge '+S.status;
- document.getElementById('msg').textContent=S.msg;
+ const dataIssue=d.logged_in&&d.data_status&&d.data_status.error;
+ const dataMessage=dataIssue?('Index candles unavailable or delayed · '+dataIssue+(d.data_status.latest?' · Latest '+d.data_status.latest:'')):'';
+ document.getElementById('msg').textContent=S.msg||dataMessage;
  document.getElementById('live').checked=c.mode==='live';document.getElementById('modeTxt').textContent=c.mode.toUpperCase();
  if(!inited||!document.activeElement.matches('input,select')){
   const ex=document.getElementById('expiry');ex.disabled=!d.expiries.length;
@@ -177,7 +179,7 @@ async function refresh(){
  document.getElementById('pickTimeField').style.display=cur==='B'?'block':'none';
  document.getElementById('tB').textContent='ORB-2 · '+(c.pick_time||'09:20')+' pick · NIFTY 60/5 · SENSEX 155/13';
  const delayed=cur==='B'?Object.entries(S.candle_health||{}).filter(([,h])=>h.stale):[];
- document.getElementById('candleWarning').textContent=delayed.map(([side,h])=>side+' candles delayed. Latest '+(h.latest||'unavailable')+(h.error?' · '+h.error:'')).join(' | ');
+ document.getElementById('candleWarning').textContent=[dataMessage,...delayed.map(([side,h])=>side+' candles delayed. Latest '+(h.latest||'unavailable')+(h.error?' · '+h.error:''))].filter(Boolean).join(' | ');
  if(cur==='B'){
   const instrument=S.instrument||(new Date().getDay()===3||new Date().getDay()===4?'SENSEX':'NIFTY');
   document.getElementById('chartTitle').textContent=S.picks
@@ -206,7 +208,7 @@ async function refresh(){
    if((S.call_candles&&S.call_candles.length)||(S.put_candles&&S.put_candles.length)){chartStatus.style.display='none';}
    else{
     chartStatus.style.display='flex';
-    chartStatus.textContent=!d.logged_in?'Login to load option candles':(S.picks?'Waiting for option 1-minute candles':'Waiting until the '+(c.pick_time||'09:20')+' option pick');
+    chartStatus.textContent=!d.logged_in?'Login to load option candles':(dataMessage||S.msg||(S.picks?'Waiting for option 1-minute candles':'Waiting for the '+(c.pick_time||'09:20')+' option pick'));
    }
   }
  }else{
