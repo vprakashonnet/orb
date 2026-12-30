@@ -45,7 +45,7 @@ table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:5px 8px;t
 #settingsToggle{width:auto;margin:0 0 10px;padding:5px 10px;background:#2a3140}
 main.settingsHidden{grid-template-columns:1fr}
 </style></head><body>
-<header><b>ORB</b><button class="tab on" id="tA" onclick="tab('A')">ORB-1 · Rs 60</button><button class="tab" id="tB" onclick="tab('B')">ORB-2 · 9:20 pick · NIFTY 60/5 · SENSEX 155/13</button><button id="settingsToggle" type="button" onclick="toggleSettings()">Hide settings</button><span id="status" class="badge">waiting</span><span id="username" style="color:#9aa5b8;font-size:13px">Not logged in</span>
+<header><b>ORB</b><button class="tab on" id="tC" onclick="tab('C')">Supertrend · 5% drop</button><button class="tab" id="tB" onclick="tab('B')">ORB-2 · 9:20 pick · NIFTY 60/5 · SENSEX 155/13</button><button id="settingsToggle" type="button" onclick="toggleSettings()">Hide settings</button><span id="status" class="badge">waiting</span><span id="username" style="color:#9aa5b8;font-size:13px">Not logged in</span>
 <label class="sw" style="margin:0 0 0 auto"><input type="checkbox" id="live"> <span id="modeTxt">PAPER</span></label>
 <span id="msg"></span></header>
 <main><div>
@@ -54,6 +54,7 @@ main.settingsHidden{grid-template-columns:1fr}
 <div class="card"><h3>Today's trades</h3><table id="trades"></table><p>Total: <b id="total">0</b></p><div id="executionLogs"></div></div>
 </div>
 <div class="card" id="settingsCard"><h3>Settings</h3><div id="settingsFields">
+<p id="trendRules" style="font-size:13px;color:#9aa5b8">Supertrend uses 3-minute candles, ATR 10, multiplier 3. Entry requires a 5% premium drop and a close below Supertrend. Exit on a close above it.</p>
 <label>Opening range (min)<input id="or_minutes" type="number"></label>
 <label>Buffer (% of range)<input id="buffer" type="number"></label>
 <label>ORB-2 low-break buffer (%)<input id="option_buffer" type="number"></label>
@@ -93,7 +94,7 @@ try{
  chartStatus.textContent='Chart unavailable: '+e.message;
 }
 let lines=[],inited=false,refreshSeq=0,refreshController=null,refreshTab=null;
-let cur='A';function tab(k){cur=k;inited=false;['A','B'].forEach(x=>document.getElementById('t'+x).className='tab'+(x==k?' on':''));refresh();}
+let cur='C';function tab(k){cur=k;inited=false;['C','B'].forEach(x=>document.getElementById('t'+x).className='tab'+(x==k?' on':''));refresh();}
 const ids=['or_minutes','buffer','option_buffer','pick_time','premium','hedge','sl_pct','exit_time','lots','expiry'];
 function brokerStatus(p){
  if(!p.broker)return '';
@@ -129,7 +130,7 @@ function toggleSettings(){
  document.getElementById('settingsToggle').textContent=hidden?'Show settings':'Hide settings';
  setTimeout(()=>{
   if(chartReady){
-   if(cur==='B'){
+   if(cur==='B'||cur==='C'){
     const c=document.getElementById('chartCall'),p=document.getElementById('chartPut');
     if(callChart) callChart.resize(c.clientWidth,420);
     if(putChart) putChart.resize(p.clientWidth,420);
@@ -176,28 +177,35 @@ async function refresh(){
   const expiryMessage=!d.logged_in?'Log into Angel One to load expiries':d.master_status==='failed'?'Expiry load failed. Retrying':'Loading expiries…';
   ex.innerHTML=d.expiries.length?d.expiries.map((e,i)=>`<option value="${i}">${i?'Next week':'This week'} (${e})</option>`).join(''):`<option value="">${expiryMessage}</option>`;
   ids.forEach(k=>{if(c[k]!==undefined&&(k!=='expiry'||!ex.disabled))document.getElementById(k).value=c[k];});inited=true;}
- document.getElementById('pickTimeField').style.display=cur==='B'?'block':'none';
+ document.getElementById('pickTimeField').style.display='block';
+ document.getElementById('trendRules').style.display=cur==='C'?'block':'none';
+ ['or_minutes','buffer','option_buffer'].forEach(k=>document.getElementById(k).closest('label').style.display=cur==='C'?'none':'block');
  document.getElementById('tB').textContent='ORB-2 · '+(c.pick_time||'09:20')+' pick · NIFTY 60/5 · SENSEX 155/13';
- const delayed=cur==='B'?Object.entries(S.candle_health||{}).filter(([,h])=>h.stale):[];
+ const delayed=Object.entries(S.candle_health||{}).filter(([,h])=>h.stale);
  document.getElementById('candleWarning').textContent=[dataMessage,...delayed.map(([side,h])=>side+' candles delayed. Latest '+(h.latest||'unavailable')+(h.error?' · '+h.error:''))].filter(Boolean).join(' | ');
- if(cur==='B'){
+ if(cur==='B'||cur==='C'){
   const instrument=S.instrument||(new Date().getDay()===3||new Date().getDay()===4?'SENSEX':'NIFTY');
-  document.getElementById('chartTitle').textContent=S.picks
+  document.getElementById('chartTitle').textContent=cur==='C' ? instrument+' Supertrend · 3-minute options' : S.picks
    ?instrument+' ORB-2 · '+S.picks.CE.strike+' CE (blue) break '+(S.call_buffer??'—')+' / '+S.picks.PE.strike+' PE (orange) break '+(S.put_buffer??'—')
    :instrument+' ORB-2 · Selected Call & Put';
   if(chartReady){
    document.getElementById('chart').classList.add('optionCharts');
    document.getElementById('chartCall').style.border='1px solid #225da8';
    document.getElementById('chartPut').style.border='1px solid #a86220';
-   cs.setData([]);callCs.setData(S.call_candles||[]);putCs.setData(S.put_candles||[]);
-   const callData=S.call_candles||[],putData=S.put_candles||[];
+   const callData=cur==='C'?(S.trend_candles?.CE||[]):(S.call_candles||[]);
+   const putData=cur==='C'?(S.trend_candles?.PE||[]):(S.put_candles||[]);
+   cs.setData([]);callCs.setData(callData);putCs.setData(putData);
    const callBuffer=typeof S.call_buffer==='number'?S.call_buffer:null;
    const putBuffer=typeof S.put_buffer==='number'?S.put_buffer:null;
-   callLowLine.setData(callData.length&&callBuffer!==null
+   callLowLine.applyOptions({title:cur==='C'?'Call Supertrend':'Call break buffer'});
+   putLowLine.applyOptions({title:cur==='C'?'Put Supertrend':'Put break buffer'});
+   callLowLine.setData(cur==='C'?(S.trends?.CE||[]):callData.length&&callBuffer!==null
     ?[{time:callData[0].time,value:callBuffer},{time:callData[callData.length-1].time,value:callBuffer}]:[]);
-   putLowLine.setData(putData.length&&putBuffer!==null
+   putLowLine.setData(cur==='C'?(S.trends?.PE||[]):putData.length&&putBuffer!==null
     ?[{time:putData[0].time,value:putBuffer},{time:putData[putData.length-1].time,value:putBuffer}]:[]);
-   if(S.picks) document.getElementById('chartTitle').textContent=(S.instrument||instrument)+' ORB-2 · '+S.picks.CE.strike+' CE (blue) break '+(callBuffer??'—')+' / '+S.picks.PE.strike+' PE (orange) break '+(putBuffer??'—');
+   if(S.picks) document.getElementById('chartTitle').textContent=cur==='C'
+    ?instrument+' Supertrend · '+['CE','PE'].map(ot=>S.picks[ot].strike+' '+ot+' entry ≤ ₹'+(S.picks[ot].px*0.95).toFixed(2)).join(' / ')
+    :(S.instrument||instrument)+' ORB-2 · '+S.picks.CE.strike+' CE (blue) break '+(callBuffer??'—')+' / '+S.picks.PE.strike+' PE (orange) break '+(putBuffer??'—');
    if(niftyBuyLine) niftyBuyLine.setData([]);
    if(niftySellLine) niftySellLine.setData([]);
    requestAnimationFrame(()=>{
@@ -205,10 +213,10 @@ async function refresh(){
     if(putChart) putChart.resize(document.getElementById('chartPut').clientWidth,420);
     callChart.timeScale().fitContent();putChart.timeScale().fitContent();
    });
-   if((S.call_candles&&S.call_candles.length)||(S.put_candles&&S.put_candles.length)){chartStatus.style.display='none';}
+   if(callData.length||putData.length){chartStatus.style.display='none';}
    else{
     chartStatus.style.display='flex';
-    chartStatus.textContent=!d.logged_in?'Login to load option candles':(dataMessage||S.msg||(S.picks?'Waiting for option 1-minute candles':'Waiting for the '+(c.pick_time||'09:20')+' option pick'));
+    chartStatus.textContent=!d.logged_in?'Login to load option candles':(dataMessage||S.msg||(S.picks?'Waiting for option '+(cur==='C'?'3':'1')+'-minute candles':'Waiting for the '+(c.pick_time||'09:20')+' option pick'));
    }
   }
  }else{
@@ -252,13 +260,13 @@ async function refresh(){
  BUY ${p.hedge.strike} ${p.hedge.type=='PE'?'Put':'Call'} @ ${p.hedge.px} → <b>${L?L.hedge:'…'}</b><br>
  Stop-loss: sold leg ≥ <b>${p.sl.toFixed(2)}</b>${brokerStatus(p)}<br>
  Open P&L (after cost): <b class="${L&&L.pnl>=0?'pos':'neg'}">${L?L.pnl:'…'}</b>`:'No open trade'+(S.picks?'<br>9:20 picks: SELL '+S.picks.PE.strike+' Put @ '+S.picks.PE.px+' / SELL '+S.picks.CE.strike+' Call @ '+S.picks.CE.px:'');
- if(cur==='B'){const ps=Object.entries(S.positions||{}),ls=S.live||{};document.getElementById('pos').innerHTML=ps.length?ps.map(([ot,p])=>{const L=ls[ot];return `<b>${ot==='CE'?'Call':'Put'}</b> · ${p.lots} lot(s) · ${p.mode}<br>SELL ${p.short.strike} ${p.short.type} @ ${p.short.px} → <b>${L?L.short:'…'}</b><br>BUY ${p.hedge.strike} ${p.hedge.type} @ ${p.hedge.px} → <b>${L?L.hedge:'…'}</b><br>Stop-loss: <b>${p.sl.toFixed(2)}</b>${brokerStatus(p)}<br>Open P&L: <b>${L?L.pnl:'…'}</b>`}).join('<hr>'):'No open trade'+(S.picks?'<br>9:20 picks: SELL '+S.picks.PE.strike+' Put @ '+S.picks.PE.px+' / SELL '+S.picks.CE.strike+' Call @ '+S.picks.CE.px:'');}
- document.getElementById('trades').innerHTML='<tr><th>Time</th><th>Side</th><th>Short</th><th>Hedge</th><th>Exit</th><th>Pts</th><th>P&L</th></tr>'+
-  S.trades.map(x=>`<tr><td>${x.entry_time}</td><td>${x.side}</td><td>${x.short.strike}${x.short.type}</td><td>${x.hedge.strike}${x.hedge.type}</td><td>${x.reason} ${x.exit_time}</td><td>${x.pts}</td><td class="${x.pnl>=0?'pos':'neg'}">${x.pnl}</td></tr>`).join('');
+ if(cur==='B'||cur==='C'){const ps=Object.entries(S.positions||{}),ls=S.live||{};document.getElementById('pos').innerHTML=ps.length?ps.map(([ot,p])=>{const L=ls[ot];return `<b>${ot==='CE'?'Call':'Put'}</b> · ${p.lots} lot(s) · ${p.mode}<br>SELL ${p.short.strike} ${p.short.type} @ ${p.short.px} → <b>${L?L.short:'…'}</b><br>BUY ${p.hedge.strike} ${p.hedge.type} @ ${p.hedge.px} → <b>${L?L.hedge:'…'}</b><br>Stop-loss: <b>${p.sl.toFixed(2)}</b>${brokerStatus(p)}<br>Open P&L: <b>${L?L.pnl:'…'}</b>`}).join('<hr>'):'No open trade'+(S.picks?'<br>Selected at '+(c.pick_time||'09:20')+': '+S.picks.PE.strike+' Put @ '+S.picks.PE.px+' / '+S.picks.CE.strike+' Call @ '+S.picks.CE.px:'');}
+ document.getElementById('trades').innerHTML='<tr><th>Strategy</th><th>Time</th><th>Side</th><th>Short</th><th>Hedge</th><th>Exit</th><th>Pts</th><th>P&L</th></tr>'+
+  S.trades.map(x=>`<tr><td>${x.strategy||'Unknown'}</td><td>${x.entry_time}</td><td>${x.side}</td><td>${x.short.strike}${x.short.type}</td><td>${x.hedge.strike}${x.hedge.type}</td><td>${x.reason} ${x.exit_time}</td><td>${x.pts}</td><td class="${x.pnl>=0?'pos':'neg'}">${x.pnl}</td></tr>`).join('');
  renderExecutionLogs(S.trades);
  const tt=document.getElementById('total');tt.textContent=d.total;tt.className=d.total>=0?'pos':'neg';
 }
-async function saveCfg(){const b={};ids.forEach(k=>{if((k!=='pick_time'||cur==='B')&&(k!=='expiry'||!document.getElementById(k).disabled))b[k]=document.getElementById(k).value;});
+async function saveCfg(){const b={};ids.forEach(k=>{if((cur!=='C'||!['or_minutes','buffer','option_buffer'].includes(k))&&(k!=='expiry'||!document.getElementById(k).disabled))b[k]=document.getElementById(k).value;});
  const r=await fetch('/api/settings?s='+cur,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
  const j=await r.json();if(!r.ok){alert(j.msg||'Could not save settings');return;}inited=false;refresh();}
 document.getElementById('live').onchange=async e=>{

@@ -24,6 +24,7 @@ MASTER_STATUS = "waiting"
 MASTER_RETRY_AT = 0
 BASE = dict(or_minutes=30, buffer=40, premium=60, hedge=5, sl_pct=30, exit_time="15:15",
             cutoff="15:00", lots=1, expiry=0, mode="paper", cost=1.5, option_buffer=10)
+STRATEGY_NAMES = {"A": "ORB-1", "B": "ORB-2", "C": "Supertrend"}
 INSTRUMENTS = {
     "NIFTY": dict(name="NIFTY", exchange="NFO", index_exchange="NSE", index_token="99926000",
                   premium=60, hedge=5),
@@ -182,7 +183,7 @@ def candidates(ot, spot, cfg):
 
 
 def pick_legs(side, spot, cfg, fixed=None):
-    ot = "PE" if side == "buy" else "CE"          # bullish -> sell put, bearish -> sell call
+    ot = fixed["type"] if fixed else ("PE" if side == "buy" else "CE")
     c = candidates(ot, spot, cfg)
     if fixed:                                      # ORB-2: short leg chosen at 9:20, refresh its price
         sh = dict(fixed); sh["px"] = ltps([sh])[sh["token"]]
@@ -250,6 +251,64 @@ def get_candles(n, exchange="NSE", symboltoken="99926000"):
         return cached
 
 
+def three_minute_candles(candles, n):
+    """Aggregate complete, session-aligned groups of three one-minute bars."""
+    groups = {}
+    for c in candles:
+        if c.get("date") != str(n.date()) or c["hm"] >= n.strftime("%H:%M"): continue
+        hour, minute = map(int, c["hm"].split(":"))
+        offset = hour * 60 + minute - (9 * 60 + 15)
+        if offset < 0: continue
+        groups.setdefault(offset // 3, {})[offset % 3] = c
+    result = []
+    for bucket in sorted(groups):
+        group = groups[bucket]
+        if set(group) != {0, 1, 2}: continue
+        a, b, c = (group[i] for i in range(3))
+        result.append(dict(time=a["time"], date=a["date"], hm=a["hm"], open=a["open"],
+                           high=max(a["high"], b["high"], c["high"]),
+                           low=min(a["low"], b["low"], c["low"]), close=c["close"]))
+    return result
+
+
+def last_closed_three_minute(n):
+    minutes = n.hour * 60 + n.minute - (9 * 60 + 15)
+    if minutes < 3: return None
+    start = 9 * 60 + 15 + (minutes // 3 - 1) * 3
+    return f"{start // 60:02d}:{start % 60:02d}"
+
+
+def supertrend(candles, period=10, multiplier=3):
+    """Wilder ATR Supertrend on completed three-minute candles."""
+    result, trs = [], []
+    atr = upper = lower = direction = previous = None
+    for c in candles:
+        if previous and c["time"] - previous["time"] != 180:
+            trs = []
+            atr = upper = lower = direction = previous = None
+        tr = max(c["high"] - c["low"], abs(c["high"] - previous["close"]),
+                 abs(c["low"] - previous["close"])) if previous else c["high"] - c["low"]
+        if atr is None:
+            trs.append(tr)
+            if len(trs) < period:
+                previous = c
+                continue
+            atr = sum(trs) / period
+            mid = (c["high"] + c["low"]) / 2
+            upper, lower, direction = mid + multiplier * atr, mid - multiplier * atr, "down"
+        else:
+            atr = (atr * (period - 1) + tr) / period
+            mid = (c["high"] + c["low"]) / 2
+            basic_upper, basic_lower = mid + multiplier * atr, mid - multiplier * atr
+            upper = basic_upper if basic_upper < upper or previous["close"] > upper else upper
+            lower = basic_lower if basic_lower > lower or previous["close"] < lower else lower
+            if direction == "down" and c["close"] > upper: direction = "up"
+            elif direction == "up" and c["close"] < lower: direction = "down"
+        result.append(dict(time=c["time"], value=lower if direction == "up" else upper))
+        previous = c
+    return result
+
+
 class Strat:
     def __init__(s, key, over, pre=False):
         s.key, s.pre, s.cfg = key, pre, {**BASE, **over}   # pre = pick the short strikes at 9:20
@@ -259,7 +318,41 @@ class Strat:
         s.S = dict(date=d, status="waiting", range=None, buy=None, sell=None, trade=None,
                    trades=[], candles=[], call_candles=[], put_candles=[], call_low=None, put_low=None,
                    call_high=None, put_high=None, call_buffer=None, put_buffer=None,
-                   option_candle_time="", signal_cursor={}, live=None, positions={}, msg="", done=False, done_options=[], picks=None)
+                   option_candle_time="", signal_cursor={}, trends={}, trend_candles={}, live=None, positions={}, msg="", done=False, done_options=[], picks=None)
+
+    def trend_signals(s, n, cs):
+        S, cfg = s.S, s.cfg
+        hm = n.strftime("%H:%M")
+        expected = last_closed_three_minute(n)
+        S["trends"] = {}
+        S["trend_candles"] = {}
+        if not S["picks"]:
+            S["status"] = "waiting for strike selection"
+            return
+        S["status"] = "sell" if S["positions"] else "warming up Supertrend"
+        for ot, field in (("CE", "call_candles"), ("PE", "put_candles")):
+            candles = three_minute_candles(S[field], n)
+            S["trend_candles"][ot] = candles
+            trend = supertrend(candles)
+            S["trends"][ot] = trend
+            if not candles or not trend or candles[-1]["hm"] != expected or trend[-1]["time"] != candles[-1]["time"]:
+                continue
+            if not S["positions"]: S["status"] = "watching Supertrend"
+            latest = candles[-1]
+            cursors = S.setdefault("signal_cursor", {})
+            previous = cursors.get(ot)
+            if previous is not None and latest["time"] <= previous: continue
+            cursors[ot] = latest["time"]
+            if previous is None or latest["time"] - previous != 180: continue
+            reference = S["picks"][ot]["px"]
+            if (hm < cfg["cutoff"] and ot not in S["done_options"] and reference > 0
+                    and latest["hm"] >= cfg.get("pick_time", "09:20")
+                    and latest["close"] <= reference * 0.95 and latest["close"] < trend[-1]["value"]):
+                try:
+                    s.enter("sell", cs[-1], n, S["picks"][ot], dict(signal_option=ot,
+                        signal_candle_time=latest["hm"], supertrend=trend[-1]["value"], reference_premium=reference))
+                except Exception as e:
+                    S["msg"] = f"{ot} entry failed: {type(e).__name__}"
 
     def enter(s, side, c, n, fixed=None, signal_info=None):
         cfg, S = s.cfg, s.S
@@ -270,7 +363,7 @@ class Strat:
             raise RuntimeError("Live entry requires a broker session and a valid option tick size")
         if cfg["mode"] == "live" and live_execution_blocked():
             raise RuntimeError("Reconcile the outstanding live position before opening another")
-        trade = dict(side=side, idx_entry=c["open"], entry_ts=c["time"], entry_time=n.strftime("%H:%M:%S"),
+        trade = dict(strategy=STRATEGY_NAMES[s.key], side=side, idx_entry=c["open"], entry_ts=c["time"], entry_time=n.strftime("%H:%M:%S"),
                      sl=round(sh["px"] * (1 + cfg["sl_pct"] / 100), 2), short=sh, hedge=hg,
                      qty=qty, lots=cfg["lots"], mode=cfg["mode"])
         if signal_info: trade.update(signal_info)
@@ -361,7 +454,9 @@ class Strat:
             S["candle_health"] = health
             S["option_candle_time"] = hm if all(not h["stale"] for h in health.values()) else ""
         closed = [c for c in cs if c["hm"] < hm]
-        if hm >= end and (s.pre or S["trade"] is None) and (s.pre or not S["done"]):
+        if s.key == "C":
+            s.trend_signals(n, cs)
+        if s.key not in ("A", "C") and hm >= end and (s.pre or S["trade"] is None) and (s.pre or not S["done"]):
             if s.pre and S["picks"]:
                 call_range = [c for c in S["call_candles"] if pick_time <= c["hm"] < end]
                 put_range = [c for c in S["put_candles"] if pick_time <= c["hm"] < end]
@@ -430,6 +525,16 @@ class Strat:
                         s.exit_trade("TIME", cs[-1]["close"], n, ot)
                     elif stop_fallback_due(t, sp):
                         s.exit_trade("SL", cs[-1]["close"], n, ot)
+                    elif s.key == "C" and S.get("trends", {}).get(ot):
+                        closed = S.get("trend_candles", {}).get(ot, [])
+                        trend = S["trends"][ot][-1]
+                        expected = last_closed_three_minute(n)
+                        if (closed and closed[-1]["hm"] == expected and closed[-1]["time"] == trend["time"]
+                                and closed[-1]["close"] > trend["value"]):
+                            s.exit_trade("SUPERTREND", cs[-1]["close"], n, ot)
+                        else:
+                            S["live"][ot] = dict(short=sp, hedge=h,
+                                pnl=round(((t["short"]["px"] - sp) + (h - t["hedge"]["px"]) - cfg["cost"]) * t["qty"], 2))
                     else:
                         S["live"][ot] = dict(short=sp, hedge=h,
                             pnl=round(((t["short"]["px"] - sp) + (h - t["hedge"]["px"]) - cfg["cost"]) * t["qty"], 2))
@@ -445,7 +550,9 @@ class Strat:
                 S["live"] = dict(short=sp, hedge=h, pnl=round(((t["short"]["px"] - sp) + (h - t["hedge"]["px"]) - cfg["cost"]) * t["qty"], 2))
 
 
-ST = {"A": Strat("A", {}), "B": Strat("B", dict(premium=60, hedge=5, cutoff="14:00", pick_time="09:20"), pre=True)}
+ST = {"A": Strat("A", {}),
+      "B": Strat("B", dict(premium=60, hedge=5, cutoff="14:00", pick_time="09:20"), pre=True),
+      "C": Strat("C", dict(premium=60, hedge=5, cutoff="14:00", pick_time="09:20"), pre=True)}
 
 
 def active_trades(state):
@@ -578,7 +685,7 @@ def load():
         for k, v in ST.items():
             if k in d:
                 v.cfg.update(d[k]["cfg"])
-                if k == "B":
+                if k in ("B", "C"):
                     instrument = "SENSEX" if now().weekday() in (2, 3) else "NIFTY"
                     v.cfg["instrument"] = instrument
                     v.cfg["premium"] = INSTRUMENTS[instrument]["premium"]
@@ -773,7 +880,8 @@ def login():
         return jsonify(ok=False, msg=f"{type(e).__name__}: {e}"), 401
     sa, CLIENT = s, d["client_id"].strip()
     with BROKER_LOCK:
-        ST["B"].S["signal_cursor"] = {}
+        for strategy in ST.values():
+            if strategy.pre: strategy.S["signal_cursor"] = {}
     threading.Thread(target=warm_chain, daemon=True, name="scrip-master-load").start()
     return jsonify(ok=True)
 
