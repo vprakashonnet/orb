@@ -251,39 +251,22 @@ def get_candles(n, exchange="NSE", symboltoken="99926000"):
         return cached
 
 
-def three_minute_candles(candles, n):
-    """Aggregate complete, session-aligned groups of three one-minute bars."""
-    groups = {}
-    for c in candles:
-        if c.get("date") != str(n.date()) or c["hm"] >= n.strftime("%H:%M"): continue
-        hour, minute = map(int, c["hm"].split(":"))
-        offset = hour * 60 + minute - (9 * 60 + 15)
-        if offset < 0: continue
-        groups.setdefault(offset // 3, {})[offset % 3] = c
-    result = []
-    for bucket in sorted(groups):
-        group = groups[bucket]
-        if set(group) != {0, 1, 2}: continue
-        a, b, c = (group[i] for i in range(3))
-        result.append(dict(time=a["time"], date=a["date"], hm=a["hm"], open=a["open"],
-                           high=max(a["high"], b["high"], c["high"]),
-                           low=min(a["low"], b["low"], c["low"]), close=c["close"]))
-    return result
+def completed_minute_candles(candles, n):
+    """Return today's completed one-minute bars in chronological order."""
+    bars = {c["time"]: c for c in candles if c.get("date") == str(n.date()) and c["hm"] < n.strftime("%H:%M")}
+    return [bars[t] for t in sorted(bars)]
 
 
-def last_closed_three_minute(n):
-    minutes = n.hour * 60 + n.minute - (9 * 60 + 15)
-    if minutes < 3: return None
-    start = 9 * 60 + 15 + (minutes // 3 - 1) * 3
-    return f"{start // 60:02d}:{start % 60:02d}"
+def last_closed_minute(n):
+    return (n - dt.timedelta(minutes=1)).strftime("%H:%M")
 
 
 def supertrend(candles, period=10, multiplier=3):
-    """Wilder ATR Supertrend on completed three-minute candles."""
+    """Wilder ATR Supertrend on completed one-minute candles."""
     result, trs = [], []
     atr = upper = lower = direction = previous = None
     for c in candles:
-        if previous and c["time"] - previous["time"] != 180:
+        if previous and c["time"] - previous["time"] != 60:
             trs = []
             atr = upper = lower = direction = previous = None
         tr = max(c["high"] - c["low"], abs(c["high"] - previous["close"]),
@@ -323,7 +306,7 @@ class Strat:
     def trend_signals(s, n, cs):
         S, cfg = s.S, s.cfg
         hm = n.strftime("%H:%M")
-        expected = last_closed_three_minute(n)
+        expected = last_closed_minute(n)
         S["trends"] = {}
         S["trend_candles"] = {}
         if not S["picks"]:
@@ -331,7 +314,7 @@ class Strat:
             return
         S["status"] = "sell" if S["positions"] else "warming up Supertrend"
         for ot, field in (("CE", "call_candles"), ("PE", "put_candles")):
-            candles = three_minute_candles(S[field], n)
+            candles = completed_minute_candles(S[field], n)
             S["trend_candles"][ot] = candles
             trend = supertrend(candles)
             S["trends"][ot] = trend
@@ -343,7 +326,7 @@ class Strat:
             previous = cursors.get(ot)
             if previous is not None and latest["time"] <= previous: continue
             cursors[ot] = latest["time"]
-            if previous is None or latest["time"] - previous != 180: continue
+            if previous is None or latest["time"] - previous != 60: continue
             reference = S["picks"][ot]["px"]
             if (hm < cfg["cutoff"] and ot not in S["done_options"] and reference > 0
                     and latest["hm"] >= cfg.get("pick_time", "09:20")
@@ -367,6 +350,9 @@ class Strat:
                      sl=round(sh["px"] * (1 + cfg["sl_pct"] / 100), 2), short=sh, hedge=hg,
                      qty=qty, lots=cfg["lots"], mode=cfg["mode"])
         if signal_info: trade.update(signal_info)
+        if s.key == "C":
+            target = broker.round_up_tick(trade["supertrend"] * 1.01, sh["tick_size"])
+            trade.update(stop_rule="SUPERTREND_PLUS_1PCT", sl=target, desired_sl=target)
         if cfg["mode"] == "live":
             trade["broker"] = dict(phase="HEDGE_SEND", sl_pct=cfg["sl_pct"], short_qty=0,
                                   hedge_qty=0, closed_short=0, short_buy_value=0)
@@ -521,14 +507,25 @@ class Strat:
                 for ot, t in list(positions.items()):
                     sp, h = px[t["short"]["token"]], px[t["hedge"]["token"]]
                     t["marks"] = dict(short=sp, hedge=h, observed_at=broker.timestamp())
+                    if s.key == "C":
+                        trend = S.get("trends", {}).get(ot, [])
+                        candles = S.get("trend_candles", {}).get(ot, [])
+                        if (trend and candles and candles[-1]["hm"] == last_closed_minute(n)
+                                and trend[-1]["time"] == candles[-1]["time"]):
+                            target = broker.round_up_tick(trend[-1]["value"] * 1.01, t["short"]["tick_size"])
+                            t["stop_rule"] = "SUPERTREND_PLUS_1PCT"
+                            t["desired_sl"] = target
+                            if t["mode"] != "live": t["sl"] = target
                     if hm >= cfg["exit_time"]:
                         s.exit_trade("TIME", cs[-1]["close"], n, ot)
                     elif stop_fallback_due(t, sp):
                         s.exit_trade("SL", cs[-1]["close"], n, ot)
+                    elif s.key == "C" and t.get("desired_sl") and sp >= t["desired_sl"]:
+                        s.exit_trade("SL", cs[-1]["close"], n, ot)
                     elif s.key == "C" and S.get("trends", {}).get(ot):
                         closed = S.get("trend_candles", {}).get(ot, [])
                         trend = S["trends"][ot][-1]
-                        expected = last_closed_three_minute(n)
+                        expected = last_closed_minute(n)
                         if (closed and closed[-1]["hm"] == expected and closed[-1]["time"] == trend["time"]
                                 and closed[-1]["close"] > trend["value"]):
                             s.exit_trade("SUPERTREND", cs[-1]["close"], n, ot)

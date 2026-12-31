@@ -88,7 +88,10 @@ def settle(trade, kind, filled, average, save):
         else:
             trade["short"]["px"] = average
             tick = trade["short"]["tick_size"]
-            trade["sl"] = round_up_tick(Decimal(str(average)) * (1 + Decimal(str(b["sl_pct"])) / 100), tick)
+            if trade.get("stop_rule") == "SUPERTREND_PLUS_1PCT":
+                trade["sl"] = round_up_tick(trade["desired_sl"], tick)
+            else:
+                trade["sl"] = round_up_tick(Decimal(str(average)) * (1 + Decimal(str(b["sl_pct"])) / 100), tick)
             b["phase"] = "STOP_SEND"
     elif kind in ("STOP", "COVER"):
         b["closed_short"] += filled
@@ -198,6 +201,21 @@ def advance(client, trade, book, save):
     if status in TERMINAL:
         settle(trade, kind, filled, average, save)
         return b["phase"] == "DONE"
+    if kind == "STOP" and b.get("stop_modify_pending"):
+        pending = b["stop_modify_pending"]
+        try: observed = float(row.get("triggerprice") or 0)
+        except (TypeError, ValueError): observed = 0
+        if abs(observed - pending["target"]) < 0.00001:
+            trade["sl"] = observed
+            del b["stop_modify_pending"]
+            save()
+        elif status in ("open", "partially executed", "partially filled") or filled:
+            del b["stop_modify_pending"]  # Let the normal fill/exit handling proceed.
+            save()
+        else:
+            if time.time() - pending["since"] > 20:
+                attention(trade, "Stop modification unconfirmed. Check the broker order immediately.", save)
+            return False
     if phase.endswith("_CANCEL_WAIT") and time.time() - b["since"] > 30:
         attention(trade, "Cancellation remains unresolved. Check the broker immediately.", save)
         return False
@@ -240,4 +258,24 @@ def advance(client, trade, book, save):
             return False
         b.update(phase=kind + "_CANCEL_WAIT", since=time.time())
         save()
+    elif (kind == "STOP" and phase == "PROTECTED" and status == "trigger pending" and not filled
+          and trade.get("stop_rule") == "SUPERTREND_PLUS_1PCT" and not b.get("exit_requested")):
+        target = trade.get("desired_sl")
+        try: observed = float(row.get("triggerprice") or 0)
+        except (TypeError, ValueError): observed = 0
+        if target and observed > 0 and abs(target - observed) > 0.00001:
+            tick = trade["short"]["tick_size"]
+            limit = round_up_tick(target * 1.01, tick)
+            params = parameters(trade["short"], "BUY", b["short_qty"], "STOPLOSS", "STOPLOSS_LIMIT",
+                                orderid=b["STOP_id"], triggerprice=f"{target:.2f}", price=f"{limit:.2f}")
+            b["stop_modify_pending"] = dict(target=target, since=time.time())
+            save()
+            try:
+                response = client.modifyOrder(params)
+                if not isinstance(response, dict) or response.get("status") is not True:
+                    raise RuntimeError("Modification unconfirmed")
+            except Exception:
+                attention(trade, "Stop modification unconfirmed. Check the broker order immediately.", save)
+                return False
+            save()
     return False
